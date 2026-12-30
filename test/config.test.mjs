@@ -20,6 +20,8 @@ test('threshold ordering and handoff path validation', () => {
   assert.throws(() => normalizeConfig({ worker: { handoffFile: '../HANDOFF.md' } }), /handoffFile/)
   assert.throws(() => normalizeConfig({ worker: { handoffFile: path.resolve('HANDOFF.md') } }), /handoffFile/)
   assert.throws(() => normalizeConfig({ quotaPause: { timezone: 'Not/AZone' } }))
+  assert.throws(() => normalizeConfig({ lanes: { A: { provider: '', model: 'x' } } }), /lanes.A.provider/)
+  assert.throws(() => normalizeConfig({ lanes: { A: { provider: 'p', model: 'm', concurrency: 0 } } }), /lanes.A.concurrency/)
 })
 
 test('config set preserves other keys', () => {

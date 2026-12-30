@@ -16,6 +16,17 @@ description: >-
 - 你只通过 shell 执行 `handoffctl ... --json`；工人是 Codex `app-server` 中运行的一轮受限会话（默认模型 `pirten/gpt-6.3-astra`）。
 - 工人**不会**自动写下一段任务，也不会自行把任务转交给新的会话；每一段都由你决定。
 
+## 0. 首次使用先引导用户创建运行方式
+
+如果 `handoffctl config show --json` 里还是默认的单通道或 `lanes` 为空，且用户还没配过：
+
+1. 先告诉用户：**“请在终端运行 `handoffctl setup`”**，按向导选择单通道或多 key 通道（每条 lane 填 provider id、模型 id、并发），确认保存。
+2. `setup` 是交互式向导，需要用户在自己的真实终端回答；不要用非交互工具反复调用它。
+3. 若用户不方便自己运行，就先用一句话问清：单通道还是多 key？每条 lane 的 provider id / 模型 id / 并发是多少？然后用 `handoffctl config set ...` 代为写入并 `handoffctl config show --json` 复核。
+4. **不要向用户索要或记录 API Key 明文**；key 只应存在于用户自己的 Codex/Magpie 配置或环境变量里。
+
+配置好后再进入下面的派发流程。
+
 ## 1. 派发前检查
 
 ```sh

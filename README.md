@@ -54,7 +54,28 @@ New-Item -ItemType Junction -Path "$HOME\.gemini\config\skills\handoffctl" -Targ
 
 DSH 会热加载技能目录；Codex / Antigravity 建议新开一次会话/重启客户端后确认技能目录里出现 `handoffctl`。
 
-### 1) 确认/调整配置
+### 0) 首次使用：先运行配置向导（推荐）
+
+第一次使用时不要先手写 JSON。在真实终端（需要是交互式 TTY）运行：
+
+```sh
+handoffctl setup
+```
+
+向导会一步步带你创建运行方式，**不会读取或打印任何 API Key / Token 值**：
+
+1. 自动列出 Codex `config.toml` 中已配置的 `[model_providers.*]`（只显示 id、名称、base_url 主机、wire_api、env_key 名称）；
+2. 选择运行方式：
+   - **1 单通道**：一个 provider / model；
+   - **2 多通道 lane**：每个 key 一条独立 lane（各自并发、各自队列，A 的配额暂停不会让 B 接管 A 的会话）；
+3. 按提示填写每条 lane 的 **provider id / 模型 id / 并发上限**（默认名 A、B，可直接回车采用）；
+4. 默认阈值直接回车采用 82/93 与 200000/232000，也可选择 `n` 自定义；
+5. 确认摘要并保存到 `~/.handoffctl/config.json`，最后打印下一步的 `start / wait / result` 命令；
+6. 如果填写的 provider 不在 Codex 配置里，会给出 `[model_providers.<id>]` 配置片段供你先补到 `~/.codex/config.toml`（不写死任何密钥）。
+
+> `setup` 必须在交互终端里运行。Agent 工具的非交互 shell 里无法回答提问；Agent 应先引导用户打开终端运行它，或按用户选项用 `handoffctl config set` 写入。
+
+### 1) 手动确认/调整配置（进阶）
 
 ```sh
 handoffctl config show
@@ -301,7 +322,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.2.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.3.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
 - 工作目录、模型与 provider 需要在 `~/.codex/config.toml`（或运行环境中）已合法配置；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -311,7 +332,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 不泄漏密钥字段）。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

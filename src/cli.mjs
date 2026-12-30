@@ -28,6 +28,7 @@ WORKERS
   stop <worker-id>
 
 CONFIG
+  setup
   config [show] [--json]
   config get [dotted.key]
   config set <dotted.key> <value>
@@ -167,7 +168,26 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.2.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.3.0\n'); return }
+
+  if (cmd === 'setup') {
+    if (!process.stdin.isTTY) {
+      throw new Error('setup 是交互向导，请在真实终端运行（不要在非交互 shell 中执行）。也可以使用 handoffctl config set lanes ...')
+    }
+    const readline = await import('node:readline/promises')
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+    const ask = async (question, fallback = '') => {
+      const hint = fallback !== '' && fallback !== undefined ? ` [${fallback}]` : ''
+      const answer = (await rl.question(`${question}${hint}: `)).trim()
+      return answer || fallback
+    }
+    try {
+      await import('./setup.mjs').then(({ runSetup }) => runSetup({ home, ask, print: (s) => process.stdout.write(String(s) + '\n') }))
+    } finally {
+      rl.close()
+    }
+    return
+  }
 
   if (cmd === 'start') {
     let prompt

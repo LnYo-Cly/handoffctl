@@ -185,7 +185,7 @@ export class WorkerRunner {
     })
     this.appendLog(`app-server spawned pid=${child.pid}`)
     await this.client.request('initialize', {
-      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.2.0' },
+      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.3.0' },
       capabilities: { experimentalApi: true },
     }, 30000)
     this.client.notify('initialized')
