@@ -1,0 +1,223 @@
+# handoffctl
+
+面向 **supervisor（主控）+ 有界工人（worker）** 模型的本地调度器：用 **SKILL + CLI** 让主控把任务派发给受管 Codex 工人会话，工人在到达阈值时写好 `HANDOFF.md` 并交回结果，由主控验收后再写下一段任务。
+
+> 主控模型不要使用这组工人所用的受限中转模型（例如 `pirten/*`）。主控可以是 DSH、Codex App、Antigravity 或任何带终端工具的 Agent —— 只需要能执行 `handoffctl ... --json`。
+
+## 设计目标
+
+- **主控只关心结果**：每段工人只执行一段任务，到阈值或完成后停在 `awaiting_supervisor`，不自动续跑、不自行决定下一步。
+- **两级阈值**：默认历史项 **82/93**、最近输入上下文 **200,000/232,000 tokens**；软阈值发 `turn/steer` 让工人收口并写 `HANDOFF.md`，硬阈值 `turn/interrupt` 强制止损，远低于 100 项 / 250K 硬上限。
+- **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId`，释放并发槽，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
+- **并发可调**：本地队列 + 并发闸门，默认全局 1；可按 provider / model 分别设置上限，并控制同一工作目录是否允许并行。
+- **零 npm 依赖**：只用 Node.js 内置模块；不修改系统 `~/.codex/config.toml`，不读取或写入任何模型 API Key。
+- **脱敏日志与错误摘要**：输出/日志对常见密钥格式做遮盖；仍请不要把真实凭据放进任务提示词或项目文件。
+
+## 环境要求
+
+- Node.js `>= 22.19`
+- Codex CLI（基于 `codex-cli 0.180.0` 的 `app-server` 协议开发与测试）
+- Codex 本机已配置好你的受限 provider（默认使用 `worker.provider = "pirten"`、`worker.model = "pirten/gpt-6.3-astra"`，对应你 `~/.codex/config.toml` 里已有的 `[model_providers.pirten]`）
+- 主控使用非受限模型
+
+> 与 Codex 插件 `pirten-handoff` 共存：handoffctl 启动的工人进程默认设置 `PIRTEN_HANDOFF_SUPERVISOR=1`，跳过那套会自行无限续段的钩子，避免双方抢控制权（`worker.disableInstalledHandoffHooks`，默认 `true`）。
+
+## 安装与快速开始
+
+```sh
+git clone <this-repo-url> handoffctl
+cd handoffctl
+# 可选：让 handoffctl 进入 PATH（纯 Node CLI，无需 npm install）
+npm link
+```
+
+不 `npm link` 时把下面的 `handoffctl` 换成 `node /path/to/handoffctl/bin/handoffctl.mjs` 即可。
+
+### 1) 确认/调整配置
+
+```sh
+handoffctl config show
+handoffctl config set worker.provider pirten
+handoffctl config set worker.model "pirten/gpt-6.3-astra"
+handoffctl config set worker.softItems 82
+handoffctl config set worker.hardItems 93
+handoffctl config set worker.softInputTokens 200000
+handoffctl config set worker.hardInputTokens 232000
+handoffctl config set concurrency.default 1
+handoffctl config set quotaPause.timezone "Asia/Shanghai"
+handoffctl config set quotaPause.defaultDailyResetTime "00:00"
+```
+
+配置文件默认在 `~/.handoffctl/config.json`；可用环境变量 `HANDOFFCTL_HOME` 改状态目录。
+
+### 2) 写任务书并派发
+
+任务书由**主控自己**按上一段结果编写，内容应包含：本段目标、已知/待改文件、验收标准、验证命令、边界与禁止事项。
+
+```sh
+handoffctl start --prompt-file ./next-task.md --cwd "D:/work/my-project" --title "step 3" --json
+# => { "id": "w-20261230-123456-ab12cd", "state": "queued|starting|running", ... }
+```
+
+`prompt` 文件不要包含任何真实密钥、Token、密码或私钥。
+
+### 3) 等待与取结果
+
+```sh
+handoffctl wait w-20261230-123456-ab12cd --timeout 30 --json
+```
+
+- `waitTimedOut: true`：仍在 `queued / starting / running / handoff_requested`，继续 `wait` 或先做别的事。
+- `waitTimedOut: false` 且 `worker.state`：
+  - `awaiting_supervisor`：本段结束或到达阈值，需要主控验收；
+  - `paused_quota` / `paused_rate_limit`：**不是失败**，已暂停并保留原会话；
+  - `failed` / `stopped`：失败或被停止。
+
+```sh
+handoffctl result <worker-id> --json          # 结果摘要、指标、工件路径
+handoffctl show <worker-id> handoff           # 读 HANDOFF.md 快照
+handoffctl show <worker-id> diff              # 读 artifacts/diff.patch
+handoffctl show <worker-id> last-message      # 读最后一条完整模型回复
+handoffctl show <worker-id> prompt            # 读当时派发的任务书
+```
+
+主控验收建议：**不要只看 `HANDOFF.md` 的自述**，结合 `git diff`、测试输出和实际交付物判断；然后由主控写新的任务书再 `start` 下一段。
+
+### 4) 并发
+
+```sh
+handoffctl start --prompt-file ./task-a.md --cwd "D:/work/a" --json
+handoffctl start --prompt-file ./task-b.md --cwd "D:/work/b" --json
+handoffctl wait <worker-id> --timeout 30 --json
+```
+
+默认 `concurrency.default = 1`。可调：
+
+```sh
+handoffctl config set concurrency.default 2
+handoffctl config set concurrency.providers '{"pirten": 2}'
+handoffctl config set concurrency.models '{"pirten/gpt-6.3-astra": 2}'
+handoffctl config set concurrency.sameWorkspaceParallel false
+```
+
+超限的工人进入 `queued`，有槽位后自动启动。生效上限优先级：`providers` > `models` > `default`。`sameWorkspaceParallel=false` 时同一工作目录同时只允许一个活跃工人。
+
+## 工人结果契约
+
+工人一轮只做一个任务：
+
+```json
+{
+  "id": "w-...",
+  "state": "awaiting_supervisor",
+  "trigger": "item_threshold | token_threshold | hard_interrupt | timeout | turn_completed",
+  "outcomeStatus": "completed | handoff_ready",
+  "metrics": {
+    "historyItems": 61,
+    "inputTokens": 183240,
+    "apiCalls": 40,
+    "softItems": 82,
+    "hardItems": 93,
+    "softInputTokens": 200000,
+    "hardInputTokens": 232000
+  },
+  "result": {
+    "status": "handoff_ready",
+    "summary": "……最后一条回复的脱敏摘要……",
+    "changedFiles": ["src/a.ts"],
+    "diffStat": "…",
+    "handoff": { "exists": true, "path": ".../HANDOFF.md", "excerpt": "…" },
+    "artifacts": { "diff": ".../diff.patch", "lastMessage": ".../last-message.txt" }
+  }
+}
+```
+
+### 指标口径
+
+- `historyItems`：Codex app-server `item/completed` 中计入的历史项：`userMessage`、`agentMessage`、`commandExecution`、`fileChange`、`mcpToolCall`、`functionCallOutput` 等；**不含** `reasoning`。可在 `worker.countedItemTypes` 调整。
+- `inputTokens`：`thread/tokenUsage/updated` 的最近一次 `last.inputTokens`（包含 instructions/tools/历史）。
+- `apiCalls`：`thread/tokenUsage/updated` 事件次数（模型请求次数近似值）。
+
+这些是本地对上游口径的保守估计；**硬阈值留了余量**，但上游若对计数口径有差异，仍以实际错误为准。不要把 82/93 直接改成 100/100。
+
+## 配额暂停与恢复
+
+当 `turn/completed`（或 RPC 错误）表明额度用尽 / 限流时：
+
+1. 工人状态变为 `paused_quota` 或 `paused_rate_limit`，**不写失败结果、不归档旧会话、不新建会话**；
+2. 保存 `threadId`，释放并发槽；状态里的 `pausedUntil` 给出恢复时间；
+3. 恢复时间的确定顺序：错误文本里的 `resets_at` / `resets_in_seconds` / `retry-after` → 无提示时 quota 使用 `quotaPause.timezone` 的下一个 `defaultDailyResetTime`（外加 `graceSeconds`），rate limit 使用 `transientRateLimitSeconds`；
+4. 到点后自动重新排队，使用 Codex `thread/resume` 恢复**同一个会话**，发送“恢复继续”指令；
+5. `wait` 在暂停时会返回 `worker.state = paused_quota`，主控可以继续做别的（非受限模型的工作），之后再 `status` / `wait` 查看。
+
+相关配置：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `quotaPause.enabled` | `true` | 是否启用配额暂停（关闭后遇到 quota 按失败处理） |
+| `quotaPause.autoResume` | `true` | 到点自动恢复原会话；`false` 时可手动 `handoffctl resume <id>` |
+| `quotaPause.timezone` | `Asia/Shanghai` | 兜底每日复位时间的时区 |
+| `quotaPause.defaultDailyResetTime` | `00:00` | 无 reset 提示时的每日复位时间 |
+| `quotaPause.graceSeconds` | `120` | 复位后等待的宽限秒数 |
+| `quotaPause.maxWaitHours` | `30` | 预计恢复等待超过该值时按失败处理并告诉主控 |
+| `quotaPause.transientRateLimitSeconds` | `300` | 普通 429 限流且无 reset 提示时的等待秒数 |
+
+> 同一会话恢复依赖 Codex 的 `thread/resume`。不要在同一段里跨 key 切换（若上游返回的引用与账号绑定，换 key 会导致无效引用）；恢复期间调度器保持原 `threadId`。
+
+## 配置参考
+
+完整默认值见 `src/config.mjs` 的 `DEFAULT_CONFIG`。主要字段：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `worker.provider` / `worker.model` | `pirten` / `pirten/gpt-6.3-astra` | Codex `thread/start` 的 `modelProvider` 与 `model` |
+| `worker.softItems` / `worker.hardItems` | `82` / `93` | 历史项软/硬阈值 |
+| `worker.softInputTokens` / `worker.hardInputTokens` | `200000` / `232000` | 输入上下文软/硬阈值 |
+| `worker.maxTurnMinutes` | `30` | 单个工人 turn 超时（中断并兜底交接） |
+| `worker.handoffFile` | `HANDOFF.md` | 相对工作目录的交接文件名（禁止绝对路径/`..`） |
+| `worker.autoCompactGuard` | `true` | `-c model_auto_compact_token_limit=1000000` + `thread/start.config`，避免 Codex 225K 自动压缩撞上游 |
+| `worker.disableInstalledHandoffHooks` | `true` | 设置 `PIRTEN_HANDOFF_SUPERVISOR=1` 跳过现有 `pirten-handoff` 钩子自动续段 |
+| `worker.fallbackHandoff` | `true` | 到阈值/超时仍没写交接单时，自动生成脱敏兜底 `HANDOFF.md` |
+| `worker.appServerCommand` / `worker.appServerArgs` | 空 | 仅用于测试或自定义 app-server 启动命令；为空时自动发现原生 Codex 可执行文件 |
+| `concurrency.*` | 见上 | 并发上限与同目录限制 |
+
+配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`config set` 的值按 JSON 解析，不能解析则当字符串。
+
+## 守护进程与状态
+
+- `handoffctl start/status/list/wait/result/stop/resume` 会自动拉起常驻守护进程（`daemon run`），通过本地 IPC（Windows 命名管道 / Unix socket）通信。
+- 状态目录默认 `~/.handoffctl/`：
+  - `config.json`、`daemon.log`、`daemon.json`
+  - `workers/<id>/meta.json`、`prompt.txt`、`result.json`
+  - `workers/<id>/artifacts/`：`diff.patch`、`last-message.txt`、`handoff.snapshot.md`、`worker.log`
+- 守护进程重启时：`queued` 继续排队，`paused_*` 按 `pausedUntil` 继续恢复；**重启时正处在运行中的 worker 会被标为 `failed`**（保留 `threadId` 供排查）。
+- 停止守护进程：`handoffctl daemon stop`。查看日志：`handoffctl daemon logs`。
+
+## 安全与隐私
+
+- 源码、配置模板、测试和示例中**不包含任何真实密钥、账号、域名凭据**。
+- 运行时不会读取/复制 `~/.codex/config.toml` 或 `auth.json`；`codex app-server` 自己使用其原有配置发请求。
+- `worker.log`、`last-message.txt`、`diff.patch`、`prompt.txt` 属于本地状态，可能包含你的任务内容与代码，请勿提交到公开仓库（`.gitignore` 已忽略 `.handoffctl/`，但请不要把 `~/.handoffctl` 复制进仓库）。
+- 日志和错误消息会对常见凭据格式做遮盖，但不能保证 100% 识别所有自定义格式；不要让任务提示词包含真实凭据，也不要要求工人打印 `.env` 或私钥文件。
+
+## 已知边界
+
+- 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
+- 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
+- 截止 v0.1.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 工作目录、模型与 provider 需要在 `~/.codex/config.toml`（或运行环境中）已合法配置；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
+- 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
+
+## 开发与测试
+
+```sh
+npm test
+```
+
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队。
+
+给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
+
+## License
+
+MIT

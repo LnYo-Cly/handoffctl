@@ -1,0 +1,31 @@
+{
+  "name": "handoffctl",
+  "version": "0.1.0",
+  "description": "Supervisor-driven, CLI-controlled handoff runner for bounded Codex/Pirten worker sessions.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LnYo-Cly/handoffctl.git"
+  },
+  "homepage": "https://github.com/LnYo-Cly/handoffctl#readme",
+  "bugs": {
+    "url": "https://github.com/LnYo-Cly/handoffctl/issues"
+  },
+  "bin": {
+    "handoffctl": "./bin/handoffctl.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "SKILL.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/config.test.mjs test/quota.test.mjs test/daemon.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "license": "MIT"
+}

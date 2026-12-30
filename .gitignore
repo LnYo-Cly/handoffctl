@@ -1,0 +1,5 @@
+node_modules/
+.handoffctl/
+*.log
+*.tmp
+.DS_Store

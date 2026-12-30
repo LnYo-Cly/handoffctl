@@ -1,0 +1,106 @@
+---
+name: handoffctl
+description: >-
+  Supervisor (non-Pirten model) workflow for dispatching bounded Codex workers through
+  handoffctl. Each worker runs one task on a limited gateway, stops at a soft/hard
+  threshold with HANDOFF.md, returns artifacts for supervision, and quota pauses are
+  resumed in the same thread after reset. Use when controlling long-running tasks on a
+  rate-limited/context-limited provider through any agent that has shell access.
+---
+
+# handoffctl 主控工作流
+
+你是**主控（supervisor）**：负责理解用户目标、拆分任务、为每段工人写任务书、验收结果、决定下一步并和用户沟通。
+
+- **主控自己必须使用非受限模型**（不要用 `pirten/*` 模型）。
+- 你只通过 shell 执行 `handoffctl ... --json`；工人是 Codex `app-server` 中运行的一轮受限会话（默认模型 `pirten/gpt-6.3-astra`）。
+- 工人**不会**自动写下一段任务，也不会自行把任务转交给新的会话；每一段都由你决定。
+
+## 1. 派发前检查
+
+```sh
+handoffctl status --json          # 守护进程是否已运行；未运行会自动拉起
+handoffctl config get worker.model --json
+handoffctl config get worker.softItems --json
+```
+
+如果模型/provider 与用户当前受限渠道不符，先用 `handoffctl config set ...` 调整（只对之后启动的 worker 生效）。
+
+写任务书到文件（下文 `<task.md>` 换成实际绝对路径）。任务书应**自包含**：
+
+1. 本段总目标与验收标准（可执行的检查命令）；
+2. 已知上下文（相关文件路径、已确认的事实、上一段 `HANDOFF.md` 的路径如有必要）；
+3. 明确边界：不要改动哪些文件、不要做哪些事；
+4. 不要包含任何真实密钥、Token、密码、私钥或认证头值。
+
+> 上一段的 `HANDOFF.md` 只是工人自述，可能有错。把它作为参考；用 `git diff`、测试输出和你亲自验证的事实写下一段任务。
+
+## 2. 派发
+
+```sh
+handoffctl start --prompt-file "<task.md>" --cwd "<project dir>" --title "<简短标题>" --json
+```
+
+记下返回的 `id`（例如 `w-20261230-123456-ab12cd`）。记录 `state`：`queued` 正常，等待调度。
+
+如需继续上一段同一项目，再写一份**新的**任务书并 `start` 一个新 worker；不要期待同一个 worker 自动续段。
+
+## 3. 等待并判断状态
+
+```sh
+handoffctl wait <id> --timeout 30 --json
+```
+
+结果里的 `waitTimedOut` 与 `worker.state`：
+
+| 情况 | 你要做什么 |
+|---|---|
+| `waitTimedOut: true`，`state=queued/running/handoff_requested/starting` | 可以继续等待（再调一次 `wait`），或处理别的任务后再查 `status <id>` |
+| `state=awaiting_supervisor` | 本段结束/到阈值，进入第 4 步验收 |
+| `state=paused_quota` 或 `paused_rate_limit` | **不是失败**。工人保留了原会话，到 `pausedUntil` 后会自动恢复（同一 thread）。你可以先做别的非受限任务；稍后 `status <id>` 或 `wait <id>` 再看。不要为了“补上”而另派一个 Pirten 工人 |
+| `state=failed` | 看 `lastError` 与 `result.error`，决定修复环境/换任务/告知用户 |
+| `state=stopped` | 已停止（你或用户要求） |
+
+`--any` 只适合没有历史遗留 worker 的场景；通常按 `id` 等待更准确。
+
+## 4. 验收一段结果
+
+```sh
+handoffctl result <id> --json
+handoffctl show <id> handoff
+handoffctl show <id> diff
+handoffctl show <id> last-message
+```
+
+必须核对可验证证据：
+
+- `result.changedFiles`、`diffStat`，并用 `git diff` 抽查关键文件；
+- `result.summary` / `last-message` 里声称的测试与命令是否可信；必要时由主控自己运行测试；
+- 如 `result.handoff.exists == false` 或 `diff` 不完整，按失败/返工处理；
+- 不要只相信 `HANDOFF.md` 或工人自述。
+
+然后由你决定：
+
+- **继续**：根据验收结果写下一段任务书，`handoffctl start ... --json` 新 worker；
+- **返工**：在任务书里写明缺陷、期望行为、复现命令；
+- **结束**：向用户汇报实际结果、未解决问题与证据。
+
+## 5. 阈值、配额与并发规则
+
+- 默认软阈值 `82` 个历史项或 `200000` 输入 tokens：工人收到 `turn/steer` 指示后写 `HANDOFF.md` 并结束本轮；硬阈值 `93` / `232000` 强制中断并自动生成脱敏兜底交接单。不要把阈值直接设到 100/250K。
+- `historyItems` 计 `userMessage`、`agentMessage`、各类工具/结果项（不含 `reasoning`），是本地保守估计；`inputTokens` 来自 Codex 的 `thread/tokenUsage/updated` 最近输入值。
+- 配额耗尽时**不要**把 `paused_*` 当作失败或重新派发替换工人；等它自动恢复原会话。若配置关闭了自动恢复，用 `handoffctl resume <id> --json`。
+- 并发控制：
+  ```sh
+  handoffctl config get concurrency.default --json
+  handoffctl config set concurrency.default 2
+  handoffctl config set concurrency.providers '{"pirten": 2}'
+  ```
+  超出上限的 worker 进入 `queued`；同一工作目录默认只允许一个活跃工人（`concurrency.sameWorkspaceParallel=false`）。不要随意拉高并发，先确认上游可承受。
+
+## 6. 安全红线
+
+- 绝不把真实 API Key、Token、密码、私钥、Cookie、认证头写进任务书、示例或提交的代码。
+- 不要让工人读取/打印 `.env`、`auth.json`、私钥等敏感文件；如必须处理配置示例，用明显占位符。
+- 恢复或续段时不要更换受限网关的 key/账号（可能触发引用无效）。
+- 若要删除/停止 worker：`handoffctl stop <id> --json`。
