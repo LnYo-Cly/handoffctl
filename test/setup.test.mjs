@@ -32,7 +32,7 @@ test('Codex provider parsing exposes routing fields only, never secret fields', 
   assert.equal(safeBaseUrlText('https://user:pass@gw-a.example/v1'), 'https://gw-a.example/v1')
 })
 
-async function scriptedSetup(home, answers) {
+async function scriptedSetup(home, answers, opts = {}) {
   let i = 0
   const questions = []
   const out = []
@@ -43,7 +43,12 @@ async function scriptedSetup(home, answers) {
     return a === undefined || a === null || a === '' ? fallback : a
   }
   const print = (s) => out.push(String(s))
-  const saved = await runSetup({ home, ask, print })
+  const saved = await runSetup({
+    home, ask, print,
+    askSecret: opts.askSecret || ask,
+    fetchModels: opts.fetchModels || (async () => { throw new Error('unexpected model fetch') }),
+    ...(opts.codexConfig ? { codexConfig: opts.codexConfig } : {}),
+  })
   return { saved, questions, out: out.join('\n') }
 }
 
@@ -82,22 +87,59 @@ test('interactive setup creates two isolated lanes and saves config', async () =
   }
 })
 
-test('interactive setup supports single provider mode', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoffctl-setup-single-'))
+test('new user without any Codex provider is guided through API key, /v1/models and Codex provider creation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoffctl-setup-new-'))
   const home = path.join(dir, 'home')
-  const oldCodexHome = process.env.CODEX_HOME
-  process.env.CODEX_HOME = path.join(dir, 'missing-codex')
+  const codexHome = path.join(dir, 'codex')
+  fs.mkdirSync(codexHome, { recursive: true })
+  const codexConfig = path.join(codexHome, 'config.toml')
+  fs.writeFileSync(codexConfig, '# existing user config\nmodel = "keep-this"\n', 'utf8')
+  const oldEnv = process.env.PIR_API_KEY_TEST
+  delete process.env.PIR_API_KEY_TEST
+  let fetched = null
   try {
-    const { saved, out } = await scriptedSetup(home, ['1', 'pirten', 'pirten/gpt-6.3-astra', 'Y', 'Y'])
+    const { saved, out } = await scriptedSetup(home, [
+      '1',            // single lane
+      'pirten',       // provider id (does not exist yet)
+      'Y',            // confirm create provider
+      'https://pirten.example/v1', // base_url
+      'PIR_API_KEY_TEST', // env_key name
+      '2',            // enter API key now
+      '',             // choose default model from fetched list
+      'Y',            // default thresholds
+      'Y',            // save
+    ], {
+      codexConfig,
+      askSecret: async () => 'fake-key-for-test-only',
+      fetchModels: async ({ baseUrl, apiKey }) => {
+        fetched = { baseUrl, apiKey }
+        return ['gpt-6.3-astra', 'gpt-6.2-sol']
+      },
+    })
     assert.ok(saved)
-    assert.ok(out.includes('以下 provider 未在 Codex 配置中发现'))
+    assert.deepEqual(fetched, { baseUrl: 'https://pirten.example/v1', apiKey: 'fake-key-for-test-only' })
+    assert.ok(out.includes('GET https://pirten.example/v1/models 成功'))
+    assert.ok(out.includes('gpt-6.3-astra'))
+    assert.ok(!out.includes('fake-key-for-test-only'), 'API key must never be printed')
     const cfg = loadConfig(home)
     assert.equal(cfg.worker.provider, 'pirten')
-    assert.equal(cfg.worker.model, 'pirten/gpt-6.3-astra')
+    assert.equal(cfg.worker.model, 'gpt-6.3-astra')
     assert.deepEqual(cfg.lanes, {})
+    const toml = fs.readFileSync(codexConfig, 'utf8')
+    assert.match(toml, /model = "keep-this"/)
+    assert.match(toml, /\[model_providers\.pirten\]/)
+    assert.match(toml, /base_url = "https:\/\/pirten\.example\/v1"/)
+    assert.match(toml, /wire_api = "responses"/)
+    assert.match(toml, /env_key = "PIR_API_KEY_TEST"/)
+    assert.ok(!toml.includes('fake-key-for-test-only'), 'Codex TOML must not contain raw key')
+    const backups = fs.readdirSync(codexHome).filter((f) => f.startsWith('config.toml.bak-'))
+    assert.equal(backups.length, 1)
+    assert.match(fs.readFileSync(path.join(codexHome, backups[0]), 'utf8'), /model = "keep-this"/)
+    const secrets = JSON.parse(fs.readFileSync(path.join(home, 'secrets.json'), 'utf8'))
+    assert.equal(secrets.PIR_API_KEY_TEST, 'fake-key-for-test-only')
   } finally {
-    if (oldCodexHome === undefined) delete process.env.CODEX_HOME
-    else process.env.CODEX_HOME = oldCodexHome
+    if (oldEnv === undefined) delete process.env.PIR_API_KEY_TEST
+    else process.env.PIR_API_KEY_TEST = oldEnv
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -11,7 +11,7 @@
 - **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId`，释放并发槽，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
 - **多 key / 多账号隔离（lanes）**：每个工人永久绑定一条 lane（对应一个 Codex model provider / key），A lane 配额暂停时新 A 任务排队等待并只恢复自己的原 thread；B lane 不会接管，且可独立工作。
 - **并发可调**：本地队列 + 并发闸门，每个 lane 默认 1；可按 lane / provider / model 设置上限，并控制同一工作目录是否允许并行。
-- **零 npm 依赖**：只用 Node.js 内置模块；不修改系统 `~/.codex/config.toml`，不读取或写入任何模型 API Key。
+- **零 npm 依赖**：只用 Node.js 内置模块；不改写 `~/.codex/config.toml`（除非你在 `setup` 新增 provider 时明确确认，自动备份原文件）；API Key 默认不采集，如需本地保存只写用户私有 `~/.handoffctl/secrets.json`，不进仓库和 config.json。
 - **脱敏日志与错误摘要**：输出/日志对常见密钥格式做遮盖；仍请不要把真实凭据放进任务提示词或项目文件。
 
 ## 环境要求
@@ -62,16 +62,25 @@ DSH 会热加载技能目录；Codex / Antigravity 建议新开一次会话/重�
 handoffctl setup
 ```
 
-向导会一步步带你创建运行方式，**不会读取或打印任何 API Key / Token 值**：
+向导会一步步带你创建运行方式，**不会回显或打印 API Key / Token**（输入时显示 `*`）：
 
 1. 自动列出 Codex `config.toml` 中已配置的 `[model_providers.*]`（只显示 id、名称、base_url 主机、wire_api、env_key 名称）；
 2. 选择运行方式：
    - **1 单通道**：一个 provider / model；
    - **2 多通道 lane**：每个 key 一条独立 lane（各自并发、各自队列，A 的配额暂停不会让 B 接管 A 的会话）；
 3. 按提示填写每条 lane 的 **provider id / 模型 id / 并发上限**（默认名 A、B，可直接回车采用）；
-4. 默认阈值直接回车采用 82/93 与 200000/232000，也可选择 `n` 自定义；
-5. 确认摘要并保存到 `~/.handoffctl/config.json`，最后打印下一步的 `start / wait / result` 命令；
-6. 如果填写的 provider 不在 Codex 配置里，会给出 `[model_providers.<id>]` 配置片段供你先补到 `~/.codex/config.toml`（不写死任何密钥）。
+4. **如果输入的 provider 不在 Codex 配置里（新用户常见情况）**，向导继续引导新增：
+   - `base_url`：Pirten 直连通常是 `https://free.pirten.com/v1`；本机 Magpie 通常是 `http://127.0.0.1:3425/v1`；
+   - `env_key`：API Key 的环境变量名（只保存名字）；
+   - API Key 来源：使用已设置的环境变量/已有密钥，或现在输入（不回显，保存到本机私有 `~/.handoffctl/secrets.json`），或稍后设置跳过探测；
+   - 自动请求 **`GET {base_url}/models`（即 `/v1/models`）** 列出可用模型（如 `gpt-6.3-astra` 或 Magpie 的 `pirten/gpt-6.3-astra`），按编号/名称选择；失败则允许手动输入；
+   - `wire_api` 自动设为 `responses`（Pirten 必须）；多通道时每条 lane 可各建一个 provider；
+5. 默认阈值直接回车采用 82/93 与 200000/232000，也可选择 `n` 自定义；
+6. 确认摘要后：
+   - 保存 `~/.handoffctl/config.json`；
+   - 对新增加的 provider，向 `~/.codex/config.toml` 追加 `[model_providers.<id>]` 块（同时生成带时间戳的 `.bak-*` 备份；不会写入原始 API Key）；
+   - 如选了本地保存密钥，写入 `~/.handoffctl/secrets.json`（仅本机，`.gitignore` 忽略 `.handoffctl/`）；handoffctl 启动工人时把其中的环境变量注入 Codex 子进程（shell 中已有同名变量时以 shell 为准）；
+7. 最后打印下一步的 `start / wait / result` 命令。
 
 > `setup` 必须在交互终端里运行。Agent 工具的非交互 shell 里无法回答提问；Agent 应先引导用户打开终端运行它，或按用户选项用 `handoffctl config set` 写入。
 
@@ -148,7 +157,7 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 
 ### handoffctl 如何选择 Pirten
 
-handoffctl 自己不保存 API Key，也不直接选择 Magpie 内部账号；它把以下两个字段传给 Codex `app-server` 的 `thread/start`（以及恢复时的 `thread/resume`）：
+handoffctl 的 `config.json` 不保存 API Key，也不直接选择 Magpie 内部账号；如果新用户在 `setup` 里选择本地保存 Key，则单独存入本机 `~/.handoffctl/secrets.json` 并在启动工人时注入环境变量。它把以下两个字段传给 Codex `app-server` 的 `thread/start`（以及恢复时的 `thread/resume`）：
 
 - `worker.provider` → Codex 配置里的 `model_providers.<id>`；
 - `worker.model` → 该 provider 的模型 id。
@@ -314,7 +323,8 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 ## 安全与隐私
 
 - 源码、配置模板、测试和示例中**不包含任何真实密钥、账号、域名凭据**。
-- 运行时不会读取/复制 `~/.codex/config.toml` 或 `auth.json`；`codex app-server` 自己使用其原有配置发请求。
+- `setup` 会只读解析 `~/.codex/config.toml` 的 provider 路由字段；经你确认新增 provider 时会先备份再追加 `[model_providers.<id>]`（只含 `env_key` 名称，不含原始 Key）。它不会读取/复制 `auth.json`；`codex app-server` 自己使用其原有配置发请求。
+- 若你选择把 API Key 保存到本机，文件在 `~/.handoffctl/secrets.json`（不在仓库、不在 config.json，Unix 权限 0600，Windows 属主目录）；不要把它提交到任何仓库或分享给他人。更推荐在 shell 环境变量中自行设置同名 `env_key`。
 - `worker.log`、`last-message.txt`、`diff.patch`、`prompt.txt` 属于本地状态，可能包含你的任务内容与代码，请勿提交到公开仓库（`.gitignore` 已忽略 `.handoffctl/`，但请不要把 `~/.handoffctl` 复制进仓库）。
 - 日志和错误消息会对常见凭据格式做遮盖，但不能保证 100% 识别所有自定义格式；不要让任务提示词包含真实凭据，也不要要求工人打印 `.env` 或私钥文件。
 
@@ -330,8 +340,8 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.3.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
-- 工作目录、模型与 provider 需要在 `~/.codex/config.toml`（或运行环境中）已合法配置；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
+- 截止 v0.4.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
+- `setup` 可代为创建并写入 Codex provider；除此之外工作目录/模型/provider 仍需要 Codex CLI 与 `~/.codex/config.toml`（或运行环境）合法可用；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
 ## 开发与测试
@@ -340,7 +350,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 不泄漏密钥字段）。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段）。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

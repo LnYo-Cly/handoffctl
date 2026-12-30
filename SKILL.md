@@ -29,10 +29,10 @@ description: >-
 
 如果 `handoffctl config show --json` 里还是默认的单通道或 `lanes` 为空，且用户还没配过：
 
-1. 先告诉用户：**“请在终端运行 `handoffctl setup`”**，按向导选择单通道或多 key 通道（每条 lane 填 provider id、模型 id、并发），确认保存。
+1. 先告诉用户：**“请在终端运行 `handoffctl setup`”**，按向导选择单通道或多 key 通道（每条 lane 填 provider id、模型 id、并发），确认保存。**如果用户完全没有配置过 Codex provider，向导会继续引导新增 provider：base_url → env_key → API Key（不回显，可保存本机 secrets 或环境变量）→ `GET /v1/models` 选模型 → `wire_api=responses` → 写入 `~/.codex/config.toml`（自动备份）**。
 2. `setup` 是交互式向导，需要用户在自己的真实终端回答；不要用非交互工具反复调用它。
 3. 若用户不方便自己运行，就先用一句话问清：单通道还是多 key？每条 lane 的 provider id / 模型 id / 并发是多少？然后用 `handoffctl config set ...` 代为写入并 `handoffctl config show --json` 复核。
-4. **不要向用户索要或记录 API Key 明文**；key 只应存在于用户自己的 Codex/Magpie 配置或环境变量里。
+4. **不要向用户索要或记录 API Key 明文**；让用户自己在终端向导里输入（不回显），或自行设置环境变量。Key 只应存在于用户自己的环境变量 / `~/.handoffctl/secrets.json` / Magpie 配置中，绝不写进任务书、仓库或 `config.json`。
 
 配置好后再进入下面的派发流程。
 

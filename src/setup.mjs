@@ -1,7 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { configPath, loadConfig, normalizeConfig, saveConfig } from './config.mjs'
+import { configPath, loadConfig, saveConfig } from './config.mjs'
+import { loadSecrets, saveSecrets, secretsPath } from './secrets.mjs'
+import { appendModelProviders } from './codex-config.mjs'
+import { fetchModelIds, modelsUrlFor } from './models.mjs'
 
 export function codexConfigPath(env = process.env) {
   const home = env.CODEX_HOME && env.CODEX_HOME.trim() ? env.CODEX_HOME : path.join(os.homedir(), '.codex')
@@ -51,18 +54,6 @@ export function safeBaseUrlText(value) {
   }
 }
 
-function providerSnippet(id) {
-  const envName = `${String(id).replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}_API_KEY`
-  return [
-    `[model_providers.${id}]`,
-    `name = "${id}"`,
-    'base_url = "<你的端点>/v1"',
-    'wire_api = "responses"',
-    `env_key = "${envName}"`,
-    'requires_openai_auth = false',
-  ].join('\n')
-}
-
 function parsePositiveInteger(text, fallback) {
   const raw = String(text ?? '').trim()
   if (raw === '') return fallback
@@ -71,25 +62,42 @@ function parsePositiveInteger(text, fallback) {
   return n
 }
 
+function suggestEnvKey(id) {
+  return `${String(id).replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}_API_KEY`
+}
+
+function pickDefaultModel(models) {
+  if (!Array.isArray(models) || models.length === 0) return ''
+  return models.find((m) => /(^|\/)gpt-6\.3-astra$/i.test(m)) || models[0]
+}
+
 /**
- * Interactive-friendly setup flow. `ask(question, defaultValue)` and `print(text)` are injected by CLI/tests.
- * Returns the saved config, or null if the user cancels.
+ * Interactive first-run setup. For a completely new user with no Codex providers it can guide:
+ * provider id -> base_url -> env_key / API key -> GET /v1/models -> choose model -> write Codex provider block.
+ * API keys are never written to repo/handoffctl config; they live in process env or local ~/.handoffctl/secrets.json.
  */
-export async function runSetup({ home, ask, print }) {
+export async function runSetup({
+  home, ask, print, askSecret = ask, fetchModels = fetchModelIds, codexConfig = codexConfigPath(process.env),
+}) {
   const say = print || ((s) => process.stdout.write(String(s) + '\n'))
-  const codexToml = codexConfigPath(process.env)
+  const codexToml = codexConfig
   let tomlText = ''
   try { tomlText = fs.readFileSync(codexToml, 'utf8') } catch {}
   const providers = parseCodexProviders(tomlText)
+  const providerMap = new Map(providers.map((p) => [p.id, p]))
   const providerIds = providers.map((p) => p.id)
   const cfg = loadConfig(home)
+  const next = structuredClone(cfg)
+  const secrets = { ...loadSecrets(home) }
+  let secretsChanged = false
+  const newProviders = []
 
   say('== handoffctl 运行配置向导（首次使用）==')
-  say('本向导不会读取或打印任何 API Key / Token 值；只列出 Codex 的 model_providers 路由信息。')
+  say('本向导不会在终端回显 API Key，也不会把 Key 写进仓库或 handoffctl 的 config.json。')
   say('')
   say(`检测到 Codex 配置：${codexToml}`)
   if (providers.length === 0) {
-    say('  （未发现 [model_providers.*]；请先确认 Codex 客户端能正常调用你的模型）')
+    say('  （未发现 [model_providers.*]；接下来可以直接在向导里新建一个 provider）')
   } else {
     for (const p of providers) {
       const bits = [p.id]
@@ -109,24 +117,113 @@ export async function runSetup({ home, ask, print }) {
     say('请输入 1 或 2。')
   }
 
-  const next = structuredClone(cfg)
-  const missingProviders = new Set()
+  async function chooseNewProvider(requestedId) {
+    say('')
+    say(`Codex 配置中没有 provider「${requestedId}」，开始引导新增。`)
+    const proceed = (await ask('是否新建这个 Codex provider? (Y/n)', 'Y')).trim().toLowerCase()
+    if (proceed === 'n' || proceed === 'no') return null
+    let baseUrl
+    for (;;) {
+      baseUrl = (await ask('base_url（Pirten 直连例：https://free.pirten.com/v1；本机 Magpie 例：http://127.0.0.1:3425/v1）', 'https://free.pirten.com/v1')).trim()
+      if (/^https?:\/\/[^\s]+$/i.test(baseUrl)) break
+      say('base_url 需以 http:// 或 https:// 开头。')
+    }
+    let envKey
+    for (;;) {
+      envKey = (await ask('API Key 的环境变量名 env_key（只保存变量名）', suggestEnvKey(requestedId))).trim()
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) break
+      say('环境变量名格式不合法。')
+    }
+    const existingKey = process.env[envKey] || secrets[envKey] || ''
+    let key = existingKey
+    let source
+    for (;;) {
+      source = (await ask(
+        `API Key 来源：[1] 使用已设置的环境变量/已保存密钥${existingKey ? '（已检测到）' : ''} [2] 现在输入 API Key（不回显，保存到 ~/.handoffctl/secrets.json） [3] 稍后设置（跳过模型探测，手动填模型）`,
+        existingKey ? '1' : '2',
+      )).trim()
+      if (source === '1' || source === '2' || source === '3') break
+      say('请输入 1、2 或 3。')
+    }
+    if (source === '1' && !key) {
+      say(`未检测到环境变量 ${envKey} 的值；跳过在线模型探测。`)
+    } else if (source === '2') {
+      for (;;) {
+        const k = String(await askSecret('API Key（输入不回显）')).trim()
+        if (k) {
+          key = k
+          if (secrets[envKey] !== k) {
+            secrets[envKey] = k
+            secretsChanged = true
+          }
+          break
+        }
+        say('API Key 不能为空；如不想现在输入请重新运行并选择 3。')
+      }
+    } else if (source === '3') {
+      key = ''
+    }
+
+    let models = []
+    if (key) {
+      try {
+        models = await fetchModels({ baseUrl, apiKey: key })
+        if (models.length > 0) {
+          say(`GET ${modelsUrlFor(baseUrl)} 成功，可用模型（${models.length}）：`)
+          models.slice(0, 80).forEach((m, i) => say(`  ${i + 1}. ${m}`))
+        } else {
+          say('模型列表为空；请手动输入模型 id。')
+        }
+      } catch (err) {
+        say(`读取 ${modelsUrlFor(baseUrl)} 失败：${err && err.message ? err.message : String(err)}；可手动输入模型 id。`)
+      }
+    }
+    newProviders.push({ id: requestedId, name: requestedId, baseUrl, envKey, wireApi: 'responses' })
+    const rec = { id: requestedId, name: requestedId, base_url: baseUrl, wire_api: 'responses', env_key: envKey }
+    providerMap.set(requestedId, rec)
+    providerIds.push(requestedId)
+    if (!providers.some((p) => p.id === requestedId)) providers.push(rec)
+    say(`将写入 Codex：${requestedId}（wire_api=responses, env_key=${envKey}）`)
+    return { id: requestedId, models }
+  }
+
+  async function chooseProvider(defaultProvider) {
+    for (;;) {
+      const id = (await ask('Codex model_provider id', defaultProvider)).trim()
+      if (!id) { say('provider id 不能为空。'); continue }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(id)) { say('provider id 只能包含字母、数字、下划线和连字符。'); continue }
+      if (providerMap.has(id)) return { id, models: null }
+      const created = await chooseNewProvider(id)
+      if (created) return created
+    }
+  }
+
+  async function chooseModel({ provider, models, defaultModel }) {
+    if (Array.isArray(models) && models.length > 0) {
+      const fallback = defaultModel || pickDefaultModel(models)
+      const ans = (await ask('选择模型（输入编号或直接输入模型 id）', fallback)).trim()
+      if (/^\d+$/.test(ans)) {
+        const idx = Number(ans) - 1
+        if (idx >= 0 && idx < models.length) return models[idx]
+      }
+      return ans
+    }
+    return (await ask('模型 id（例：pirten/gpt-6.3-astra 或 gpt-6.3-astra）', defaultModel)).trim()
+  }
 
   if (mode === '1') {
-    const defaultProvider = cfg.worker.provider || providerIds[0] || 'pirten'
-    const provider = (await ask('Codex model_provider id', defaultProvider)).trim()
-    const defaultModel = provider === cfg.worker.provider ? cfg.worker.model : (provider === 'pirten' ? 'pirten/gpt-6.3-astra' : '')
-    const model = (await ask('模型 id（例：pirten/gpt-6.3-astra 或 gpt-6.3-astra）', defaultModel)).trim()
+    const { id: provider, models } = await chooseProvider(cfg.worker.provider || providerIds[0] || 'pirten')
+    const defaultModel = models ? pickDefaultModel(models) : (provider === cfg.worker.provider ? cfg.worker.model : (provider === 'pirten' ? 'pirten/gpt-6.3-astra' : ''))
+    const model = await chooseModel({ provider, models, defaultModel })
     if (!model) throw new Error('模型 id 不能为空')
-    if (!providerIds.includes(provider)) missingProviders.add(provider)
     next.worker.provider = provider
     next.worker.model = model
     next.lanes = {}
   } else {
     if (providerIds.length < 2) {
       say('')
-      say('提示：多通道需要至少两个独立的 Codex model_provider（每个对应一把 key / 一个账号池）。')
-      say('如果下面输入了 Codex 配置里不存在的 provider id，向导结束后会给出配置片段，请先补到 ~/.codex/config.toml。')
+      say('提示：多通道通常需要两个独立的 Codex model_provider（每个对应一把 key / 一个账号池）。')
+      say('下面如果输入不存在的 provider id，向导会继续引导你新建（base_url、env_key、API Key、/v1/models 选模型）。')
     }
     let count
     for (;;) {
@@ -138,20 +235,19 @@ export async function runSetup({ home, ask, print }) {
       say('')
       say(`--- 通道 ${i + 1}/${count} ---`)
       const fallbackName = i < 26 ? String.fromCharCode(65 + i) : `L${i + 1}`
-      let name = (await ask('通道名称（用于 start --lane，如 A / B）', fallbackName)).trim()
+      const name = (await ask('通道名称（用于 start --lane，如 A / B）', fallbackName)).trim()
       if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(name)) throw new Error('通道名称格式不合法')
       if (Object.hasOwn(lanes, name)) throw new Error(`通道名称重复: ${name}`)
       const providerDefault = providerIds[i] || (i === 0 ? cfg.worker.provider : '')
-      const provider = (await ask('Codex model_provider id', providerDefault)).trim()
+      const { id: provider, models } = await chooseProvider(providerDefault)
       if (!provider) throw new Error('provider id 不能为空')
-      const modelDefault = provider === cfg.worker.provider ? cfg.worker.model : ''
-      const model = (await ask('模型 id（例：gpt-6.3-astra 或 pirten_a/gpt-6.3-astra）', modelDefault)).trim()
+      const defaultModel = models ? pickDefaultModel(models) : (provider === cfg.worker.provider ? cfg.worker.model : '')
+      const model = await chooseModel({ provider, models, defaultModel })
       if (!model) throw new Error('模型 id 不能为空')
       let concurrency
       for (;;) {
         try { concurrency = parsePositiveInteger(await ask('该通道并发上限', '1'), 1); break } catch (e) { say(String(e.message || e)) }
       }
-      if (!providerIds.includes(provider)) missingProviders.add(provider)
       lanes[name] = { provider, model, concurrency }
     }
     next.lanes = lanes
@@ -187,6 +283,8 @@ export async function runSetup({ home, ask, print }) {
     for (const [name, lane] of Object.entries(next.lanes)) say(`  lane ${name}: provider=${lane.provider}  model=${lane.model}  concurrency=${lane.concurrency}`)
   }
   say(`  阈值: items ${next.worker.softItems}/${next.worker.hardItems}, tokens ${next.worker.softInputTokens}/${next.worker.hardInputTokens}`)
+  if (newProviders.length > 0) say(`  将新增 Codex provider（写入 ${codexToml}，UTF-8，备份原文件）：${newProviders.map((p) => p.id).join(', ')}`)
+  if (secretsChanged) say(`  API Key 将保存到本机 ${secretsPath(home)}（仅当前用户，不写入仓库/config.json）`)
   const confirm = (await ask(`保存到 ${configPath(home)} ? (Y/n)`, 'Y')).trim().toLowerCase()
   if (confirm === 'n' || confirm === 'no') {
     say('已取消，未修改配置。')
@@ -194,16 +292,23 @@ export async function runSetup({ home, ask, print }) {
   }
   const saved = saveConfig(next, home)
   say(`已保存：${configPath(home)}`)
-  if (missingProviders.size > 0) {
-    say('')
-    say('以下 provider 未在 Codex 配置中发现，请先补齐（不要把真实 key 写进 TOML，用 env_key）：')
-    for (const id of missingProviders) { say(''); say(providerSnippet(id)) }
+  if (newProviders.length > 0) {
+    try {
+      const result = appendModelProviders(codexToml, newProviders)
+      say(`已写入 Codex provider：${result.appended.join(', ') || '(已存在，未改动)'} → ${codexToml}`)
+      if (result.backup) say(`原配置已备份：${result.backup}`)
+    } catch (err) {
+      say(`写入 Codex 配置失败：${err && err.message ? err.message : String(err)}（请手动添加 provider）`)
+    }
+  }
+  if (secretsChanged) {
+    try { say(`API Key 已保存到：${saveSecrets(home, secrets)}（请勿提交到仓库）`) } catch (err) { say(`保存 API Key 失败：${err && err.message ? err.message : String(err)}`) }
   }
   say('')
   say('下一步：')
   if (mode === '2') {
     const first = Object.keys(saved.lanes)[0]
-    say(`  1) 写任务书 next-task.md（目标、验收标准、边界，禁止写入真实密钥）`)
+    say('  1) 写任务书 next-task.md（目标、验收标准、边界，禁止写入真实密钥）')
     say(`  2) handoffctl start --lane ${first} --prompt-file ./next-task.md --cwd "<项目目录>" --json`)
   } else {
     say('  1) 写任务书 next-task.md（目标、验收标准、边界，禁止写入真实密钥）')

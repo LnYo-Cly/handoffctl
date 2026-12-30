@@ -168,7 +168,7 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.3.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.4.0\n'); return }
 
   if (cmd === 'setup') {
     if (!process.stdin.isTTY) {
@@ -176,13 +176,31 @@ export async function main(argv) {
     }
     const readline = await import('node:readline/promises')
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+    let secretInput = false
+    // Avoid echoing typed API keys to the terminal (question text is printed explicitly by askSecret).
+    rl._writeToOutput = function writeToOutput(chunk) {
+      if (!secretInput) { process.stdout.write(chunk); return }
+      if (String(chunk).includes('\n')) process.stdout.write('\n')
+      else process.stdout.write('*')
+    }
     const ask = async (question, fallback = '') => {
       const hint = fallback !== '' && fallback !== undefined ? ` [${fallback}]` : ''
       const answer = (await rl.question(`${question}${hint}: `)).trim()
       return answer || fallback
     }
+    const askSecret = async (question) => {
+      process.stdout.write(`${question}: `)
+      secretInput = true
+      try {
+        const answer = await rl.question('')
+        process.stdout.write('\n')
+        return answer.trim()
+      } finally {
+        secretInput = false
+      }
+    }
     try {
-      await import('./setup.mjs').then(({ runSetup }) => runSetup({ home, ask, print: (s) => process.stdout.write(String(s) + '\n') }))
+      await import('./setup.mjs').then(({ runSetup }) => runSetup({ home, ask, askSecret, print: (s) => process.stdout.write(String(s) + '\n') }))
     } finally {
       rl.close()
     }

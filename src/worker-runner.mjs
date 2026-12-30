@@ -8,6 +8,7 @@ import {
   buildResumePrompt, collectArtifacts,
 } from './handoff.mjs'
 import { excerpt, nowIso, redactSecrets } from './util.mjs'
+import { loadSecrets } from './secrets.mjs'
 
 const DEFAULT_TURN_TIMEOUT_MS = 30 * 60 * 1000
 
@@ -166,7 +167,8 @@ export class WorkerRunner {
 
   async spawnAndInitialize() {
     const { cmd, args } = this.resolveCommand()
-    const env = { ...process.env }
+    // Local-only saved secrets fill env vars (e.g. env_key for a provider) when the shell doesn't define them.
+    const env = { ...loadSecrets(this.store.home), ...process.env }
     if (this.cfg.worker.disableInstalledHandoffHooks) env.PIRTEN_HANDOFF_SUPERVISOR = '1'
     const child = spawn(cmd, args, { cwd: this.worker.cwd, stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide: true })
     this.child = child
@@ -185,7 +187,7 @@ export class WorkerRunner {
     })
     this.appendLog(`app-server spawned pid=${child.pid}`)
     await this.client.request('initialize', {
-      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.3.0' },
+      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.4.0' },
       capabilities: { experimentalApi: true },
     }, 30000)
     this.client.notify('initialized')
