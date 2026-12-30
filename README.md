@@ -33,6 +33,26 @@ npm link
 
 不 `npm link` 时把下面的 `handoffctl` 换成 `node /path/to/handoffctl/bin/handoffctl.mjs` 即可。
 
+### 把 SKILL 安装到主控客户端
+
+各客户端都把“目录含 `SKILL.md`”作为技能；把本仓库目录链接到对应技能目录即可（同一份文件三端共用）：
+
+```sh
+# Linux / macOS
+ln -s "$PWD" ~/.agents/skills/handoffctl          # DSH（user-agents 根）
+ln -s "$PWD" ~/.codex/skills/handoffctl           # Codex App / CLI
+ln -s "$PWD" ~/.gemini/config/skills/handoffctl   # Antigravity
+```
+
+```powershell
+# Windows（PowerShell；也可用 mklink /J）
+New-Item -ItemType Junction -Path "$HOME\.agents\skills\handoffctl" -Target (Get-Location)
+New-Item -ItemType Junction -Path "$HOME\.codex\skills\handoffctl" -Target (Get-Location)
+New-Item -ItemType Junction -Path "$HOME\.gemini\config\skills\handoffctl" -Target (Get-Location)
+```
+
+DSH 会热加载技能目录；Codex / Antigravity 建议新开一次会话/重启客户端后确认技能目录里出现 `handoffctl`。
+
 ### 1) 确认/调整配置
 
 ```sh
