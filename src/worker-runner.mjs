@@ -359,6 +359,15 @@ export class WorkerRunner {
     }
   }
 
+  forceKill() {
+    clearInterval(this.interval)
+    clearTimeout(this.turnTimer)
+    clearTimeout(this.forceFinishTimer)
+    clearTimeout(this.forceKillTimer)
+    try { this.client?.close() } catch {}
+    killChildTree(this.child)
+  }
+
   async finishTurnOutcome(turn) {
     if (this.stopRequested) return { state: 'stopped' }
     const status = turn?.status || 'failed'

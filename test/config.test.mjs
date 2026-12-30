@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import path from 'node:path'
 import { normalizeConfig, setConfigPath, DEFAULT_CONFIG } from '../src/config.mjs'
 import { redactSecrets } from '../src/util.mjs'
 
@@ -17,7 +18,7 @@ test('threshold ordering and handoff path validation', () => {
   assert.throws(() => normalizeConfig({ worker: { softItems: 93, hardItems: 93 } }), /softItems/)
   assert.throws(() => normalizeConfig({ worker: { softInputTokens: 300000, hardInputTokens: 250000 } }), /softInputTokens/)
   assert.throws(() => normalizeConfig({ worker: { handoffFile: '../HANDOFF.md' } }), /handoffFile/)
-  assert.throws(() => normalizeConfig({ worker: { handoffFile: 'C:/tmp/HANDOFF.md' } }), /handoffFile/)
+  assert.throws(() => normalizeConfig({ worker: { handoffFile: path.resolve('HANDOFF.md') } }), /handoffFile/)
   assert.throws(() => normalizeConfig({ quotaPause: { timezone: 'Not/AZone' } }))
 })
 

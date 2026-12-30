@@ -138,10 +138,10 @@ export class Daemon {
 
   async launch(worker) {
     if (this.runners.has(worker.id)) return
-    const cfg = normalizeConfig(worker.settings || this.reloadConfig())
-    const runner = new WorkerRunner({ worker, cfg, store: this.store, log: (line) => this.log(`[${worker.id}] ${line}`) })
-    this.runners.set(worker.id, runner)
     try {
+      const cfg = normalizeConfig(worker.settings || this.reloadConfig())
+      const runner = new WorkerRunner({ worker, cfg, store: this.store, log: (line) => this.log(`[${worker.id}] ${line}`) })
+      this.runners.set(worker.id, runner)
       const outcome = await runner.run()
       this.applyOutcome(worker, outcome, cfg)
     } catch (err) {
@@ -372,7 +372,7 @@ export class Daemon {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     for (const runner of this.runners.values()) {
-      try { runner.requestStop() } catch {}
+      try { runner.requestStop(); runner.forceKill() } catch {}
     }
     await new Promise((resolve) => {
       if (!this.server) return resolve()
