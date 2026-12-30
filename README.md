@@ -321,7 +321,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 ## 与 `/harness-ceo` / Harness Anything 的关系
 
 - 两者不在同一层：`harness-ceo` 负责 Harness Anything 的任务生命周期、`ha task`、worktree、委托、验收与合并；`handoffctl` 只是一个受限模型工人的有界执行/交接工具。
-- 在已接入 Harness Anything 且由 `/harness-ceo` 管理的任务里，默认遵循 `harness-ceo` 的 `ha` 流程，不要用 `handoffctl start` 擅自替换 `ha agent run` 或绕过受管工作树。
+- **可以用在 Harness Anything 管理的项目里**：先按 `harness-ceo` 流程创建/复用 `ha task`，把 handoffctl 作为该任务内部的执行工具，并只在任务自己的受管 worktree 里 `handoffctl start --cwd <worktree>`；任务生命周期、验收、评审、合并仍由 `harness-ceo` 负责。若任务契约要求 `ha agent run`，让该 worker 在 worktree 内调用 handoffctl，或先与用户确认把 handoffctl 写入任务计划的执行方式；不要绕过 `ha task` 或自行复制工作树。
 - 不要让 handoffctl 工人与 Harness worker 或其他 Agent 同时写同一目录；handoffctl 的同目录锁只覆盖它自己的工人。
 - handoffctl 的结果不会自动写入 Harness ledger；如果确需作为某个 `ha` 任务的底层执行器，需要由任务 owner 自行记录产物与验收证据。
 - 非 Harness 项目或未被 Harness 管理的独立长任务可独立使用，skills 名称和状态目录不重叠（`~/.handoffctl` vs Harness 数据）。

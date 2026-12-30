@@ -20,7 +20,7 @@ description: >-
 
 `handoffctl` 是执行层工具，**不是** Harness Anything 任务管理器的替代品；同一段任务里只让一个层当“主控”：
 
-- **如果当前项目已接入 Harness Anything，且用户调用了 `/harness-ceo`（或 `/harness-install`、`/preset-trigger` 等 Harness 工作流技能）**：任务生命周期、`ha task` 记录、worktree、委托对象、验收与合并由 `harness-ceo` 规则负责。不要在 `harness-ceo` 任务里擅自用 `handoffctl start` 替换 `ha agent run`，也不要用它绕过 Harness 管理的工作树/写入归属。
+- **可以在 Harness Anything 管理的任务里使用 handoffctl**，但仅作为该任务内部的执行工具：任务生命周期、`ha task` 记录、worktree、验收与合并仍由 `harness-ceo` 规则负责。若任务契约要求委托某个 `ha agent`，让该 worker 在任务 worktree 内调用 handoffctl，或先与用户确认把 handoffctl 明确写进该任务计划的执行方式；不要用 handoffctl 绕过 `ha task` 创建或绕过 Harness 管理的 worktree/写入归属。
 - **不要并发写同一工作区**：`handoffctl` 自己的同目录锁只覆盖 handoffctl 工人，覆盖不了 Harness/其它 Agent。同一目录有 Harness worker 或其他活跃写入者时，不要再派 handoffctl 工人。
 - `handoffctl` 的 worker 结果**不会自动进入 Harness ledger**。若用户明确要求在一个 Harness 任务里用 handoffctl 作为底层执行器，仍然由 `harness-ceo` 那条任务记录负责该任务，并由主控把产物、验收与结果手工记到对应 `ha` 任务上；否则按未接入 Harness 的独立工具使用。
 - 非 Harness 项目、或没有 `/harness-ceo` 在管的独立长任务：正常使用本技能，互不相关。
