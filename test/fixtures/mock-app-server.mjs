@@ -99,7 +99,7 @@ function startScenario(state, cwd, scenario) {
       usage(state, 800)
       emitItem(state, { type: 'agentMessage', text: 'mock quota failure' })
       later(() => complete(state, 'failed', {
-        message: '429 usage limit reached: {"type":"usage_limit_reached","resets_in_seconds":1}',
+        message: '429 usage limit reached: {"type":"usage_limit_reached","resets_in_seconds":2}',
         codexErrorInfo: 'usageLimitExceeded',
       }), 40)
       return

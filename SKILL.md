@@ -21,10 +21,17 @@ description: >-
 ```sh
 handoffctl status --json          # 守护进程是否已运行；未运行会自动拉起
 handoffctl config get worker.model --json
-handoffctl config get worker.softItems --json
+  handoffctl config get worker.softItems --json
 ```
 
 如果模型/provider 与用户当前受限渠道不符，先用 `handoffctl config set ...` 调整（只对之后启动的 worker 生效）。
+
+如果用户有多把受限 key（多个 Pirten 账号），必须先看 `handoffctl config get lanes --json`：
+
+- 每条 lane 代表一个独立的 key/provider；用 `handoffctl start --lane <lane> --prompt-file ... --cwd ... --json` 明确指定。
+- **不要把同一个任务或 A lane 未完成的会话改派给 B lane**，也不要在 A 配额暂停时用 B 另起替代工人。A 的原 worker 会在恢复时间后自己恢复同一 thread。
+- 如果任务确实彼此独立且用户希望使用 B，才可以为 B 写**新的独立任务**并指定 `--lane B`。
+- 不要为了绕过 A 的额度暂停而修改某个 lane 的 provider/model；需要改配置时先和用户确认。
 
 写任务书到文件（下文 `<task.md>` 换成实际绝对路径）。任务书应**自包含**：
 
@@ -90,6 +97,7 @@ handoffctl show <id> last-message
 - 默认软阈值 `82` 个历史项或 `200000` 输入 tokens：工人收到 `turn/steer` 指示后写 `HANDOFF.md` 并结束本轮；硬阈值 `93` / `232000` 强制中断并自动生成脱敏兜底交接单。不要把阈值直接设到 100/250K。
 - `historyItems` 计 `userMessage`、`agentMessage`、各类工具/结果项（不含 `reasoning`），是本地保守估计；`inputTokens` 来自 Codex 的 `thread/tokenUsage/updated` 最近输入值。
 - 配额耗尽时**不要**把 `paused_*` 当作失败或重新派发替换工人；等它自动恢复原会话。若配置关闭了自动恢复，用 `handoffctl resume <id> --json`。
+- 多 key 隔离：每条 lane 有自己的队列与并发；A lane 有暂停时，新的 A 任务会保持 `queued`，只等待 A 恢复，不会被调度到 B lane。`wait` 返回的 worker 里可核对 `lane/provider/model/threadId`。
 - 并发控制：
   ```sh
   handoffctl config get concurrency.default --json

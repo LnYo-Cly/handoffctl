@@ -22,6 +22,10 @@ function normCwd(cwd) {
   return process.platform === 'win32' ? p.toLowerCase() : p
 }
 
+function laneOf(worker) {
+  return worker.lane || 'default'
+}
+
 function defaultTitle(prompt) {
   const line = String(prompt).split(/\r?\n/).map((x) => x.trim()).find(Boolean) || 'worker task'
   return excerpt(line.replace(/^#+\s*/, ''), 80)
@@ -101,20 +105,34 @@ export class Daemon {
     this.schedule()
   }
 
-  limitFor(cfg, provider, model) {
+  limitFor(cfg, worker) {
     const c = cfg.concurrency
-    if (Object.hasOwn(c.providers || {}, provider)) return { scope: 'provider', key: provider, limit: c.providers[provider] }
-    if (Object.hasOwn(c.models || {}, model)) return { scope: 'model', key: model, limit: c.models[model] }
-    return { scope: 'global', key: '*', limit: c.default }
+    const laneId = laneOf(worker)
+    const laneCfg = cfg.lanes?.[laneId]
+    if (laneCfg && laneCfg.concurrency !== undefined) return { scope: 'lane', key: laneId, limit: laneCfg.concurrency }
+    if (Object.hasOwn(c.providers || {}, worker.provider)) return { scope: 'provider', key: worker.provider, limit: c.providers[worker.provider] }
+    if (Object.hasOwn(c.models || {}, worker.model)) return { scope: 'model', key: worker.model, limit: c.models[worker.model] }
+    return { scope: 'lane', key: laneId, limit: c.default }
   }
 
   canStart(worker, cfg) {
     const active = [...this.workers.values()].filter((w) => ACTIVE_STATES.has(w.state))
-    const l = this.limitFor(cfg, worker.provider, worker.model)
+    const laneId = laneOf(worker)
+    const now = Date.now()
+    // A lane whose account/key is quota-exhausted must stay closed for NEW work until reset
+    // (or until the paused worker is manually resumed / stopped). Other lanes are unaffected.
+    const laneBlocked = [...this.workers.values()].some((w) => {
+      if (laneOf(w) !== laneId || !PAUSED_STATES.has(w.state)) return false
+      const at = Date.parse(w.pausedUntil || '')
+      return Number.isFinite(at) ? at > now : true
+    })
+    if (laneBlocked) return false
+    const activeInLane = active.filter((w) => laneOf(w) === laneId)
+    const l = this.limitFor(cfg, worker)
     let inScope
-    if (l.scope === 'provider') inScope = active.filter((w) => w.provider === worker.provider)
-    else if (l.scope === 'model') inScope = active.filter((w) => w.model === worker.model)
-    else inScope = active
+    if (l.scope === 'provider') inScope = activeInLane.filter((w) => w.provider === worker.provider)
+    else if (l.scope === 'model') inScope = activeInLane.filter((w) => w.model === worker.model)
+    else inScope = activeInLane
     if (inScope.length >= l.limit) return false
     if (!cfg.concurrency.sameWorkspaceParallel) {
       const dir = normCwd(worker.cwd)
@@ -212,8 +230,18 @@ export class Daemon {
     const base = this.reloadConfig()
     const cfgObj = structuredClone(base)
     const overrides = params.overrides && typeof params.overrides === 'object' ? params.overrides : {}
+    const laneId = params.lane ? String(params.lane) : 'default'
+    const laneDef = cfgObj.lanes?.[laneId]
+    if (params.lane && !laneDef) throw new Error(`unknown lane: ${laneId}`)
+    if (params.lane && (overrides.provider !== undefined || overrides.model !== undefined)) {
+      throw new Error('lane already fixes provider/model; do not also pass --provider/--model')
+    }
     const allowed = ['provider', 'model', 'softItems', 'hardItems', 'softInputTokens', 'hardInputTokens', 'maxTurnMinutes', 'sandbox', 'fallbackHandoff']
     for (const k of allowed) if (overrides[k] !== undefined) cfgObj.worker[k] = overrides[k]
+    if (laneDef) {
+      cfgObj.worker.provider = laneDef.provider
+      cfgObj.worker.model = laneDef.model
+    }
     const cfg = normalizeConfig(cfgObj)
 
     const id = newWorkerId()
@@ -221,6 +249,7 @@ export class Daemon {
     const worker = {
       id, createdAt, updatedAt: createdAt, state: 'queued',
       title: excerpt(String(params.title || defaultTitle(prompt)), 120),
+      lane: laneId,
       cwd, provider: cfg.worker.provider, model: cfg.worker.model,
       threadId: null, pendingResume: false, pausedUntil: null, pauseInfo: null,
       trigger: null, outcomeStatus: null, lastError: null,

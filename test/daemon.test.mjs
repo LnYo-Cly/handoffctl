@@ -164,3 +164,76 @@ test('concurrency limit queues a second worker until the first frees its slot', 
     assert.equal(doneB.state, 'awaiting_supervisor')
   })
 })
+
+test('lanes isolate providers/models and each lane keeps its own concurrency', async (t) => {
+  await withDaemon(t, (cfg) => {
+    cfg.concurrency.default = 1
+    cfg.lanes = {
+      A: { provider: 'provider-a', model: 'model-a', concurrency: 1 },
+      B: { provider: 'provider-b', model: 'model-b', concurrency: 1 },
+    }
+  }, async ({ home, work }) => {
+    const workB = tempDir('handoffctl-work-lane-b-')
+    t.after(() => { try { fs.rmSync(workB, { recursive: true, force: true }) } catch {} })
+    const a = await requestDaemon(home, 'start', { prompt: '[MOCK:SLOW] A task', cwd: work, lane: 'A' })
+    assert.equal(a.lane, 'A')
+    assert.equal(a.provider, 'provider-a')
+    assert.equal(a.model, 'model-a')
+    await waitState(home, a.id, ['running'], 5000)
+    const b = await requestDaemon(home, 'start', { prompt: '[MOCK:NORMAL] B task', cwd: workB, lane: 'B' })
+    assert.equal(b.lane, 'B')
+    assert.equal(b.provider, 'provider-b')
+    assert.equal(b.model, 'model-b')
+    assert.notEqual(b.state, 'queued', 'B lane must not wait behind A lane')
+    const [da, db] = await Promise.all([
+      waitState(home, a.id, ['awaiting_supervisor', 'failed'], 15000),
+      waitState(home, b.id, ['awaiting_supervisor', 'failed'], 15000),
+    ])
+    assert.equal(da.state, 'awaiting_supervisor')
+    assert.equal(db.state, 'awaiting_supervisor')
+    assert.equal(da.provider, 'provider-a')
+    assert.equal(db.provider, 'provider-b')
+  })
+})
+
+test('quota-exhausted lane A stays closed for new A work while B works; A resumes only its own same thread', async (t) => {
+  await withDaemon(t, (cfg) => {
+    cfg.concurrency.default = 1
+    cfg.lanes = {
+      A: { provider: 'provider-a', model: 'model-a', concurrency: 1 },
+      B: { provider: 'provider-b', model: 'model-b', concurrency: 1 },
+    }
+  }, async ({ home, work }) => {
+    const workA2 = tempDir('handoffctl-work-a2-')
+    const workB = tempDir('handoffctl-work-b-')
+    t.after(() => {
+      for (const d of [workA2, workB]) { try { fs.rmSync(d, { recursive: true, force: true }) } catch {} }
+    })
+    const a1 = await requestDaemon(home, 'start', { prompt: '[MOCK:QUOTA] A long task', cwd: work, lane: 'A' })
+    const paused = await waitState(home, a1.id, ['paused_quota', 'failed'], 6000)
+    assert.equal(paused.state, 'paused_quota')
+    const originalThread = paused.threadId
+    assert.ok(originalThread)
+
+    // New A work must queue behind the paused A lane, not fail or run on another key.
+    const a2 = await requestDaemon(home, 'start', { prompt: '[MOCK:NORMAL] A second task', cwd: workA2, lane: 'A' })
+    assert.equal(a2.state, 'queued')
+    // B lane is independent and can execute tasks explicitly assigned to it.
+    const b1 = await requestDaemon(home, 'start', { prompt: '[MOCK:NORMAL] B task', cwd: workB, lane: 'B' })
+    const doneB = await waitState(home, b1.id, ['awaiting_supervisor', 'failed'], 6000)
+    assert.equal(doneB.state, 'awaiting_supervisor')
+    assert.equal(doneB.provider, 'provider-b')
+    assert.equal((await getWorker(home, a2.id)).state, 'queued', 'A2 must still wait while A lane is blocked')
+
+    const resumedA1 = await waitState(home, a1.id, ['awaiting_supervisor', 'failed'], 12000)
+    assert.equal(resumedA1.state, 'awaiting_supervisor')
+    assert.equal(resumedA1.metrics.resumedCount, 1)
+    assert.equal(resumedA1.threadId, originalThread)
+    assert.equal(resumedA1.provider, 'provider-a')
+    assert.equal(resumedA1.lane, 'A')
+
+    const doneA2 = await waitState(home, a2.id, ['awaiting_supervisor', 'failed'], 12000)
+    assert.equal(doneA2.state, 'awaiting_supervisor')
+    assert.equal(doneA2.provider, 'provider-a')
+  })
+})

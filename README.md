@@ -9,7 +9,8 @@
 - **主控只关心结果**：每段工人只执行一段任务，到阈值或完成后停在 `awaiting_supervisor`，不自动续跑、不自行决定下一步。
 - **两级阈值**：默认历史项 **82/93**、最近输入上下文 **200,000/232,000 tokens**；软阈值发 `turn/steer` 让工人收口并写 `HANDOFF.md`，硬阈值 `turn/interrupt` 强制止损，远低于 100 项 / 250K 硬上限。
 - **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId`，释放并发槽，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
-- **并发可调**：本地队列 + 并发闸门，默认全局 1；可按 provider / model 分别设置上限，并控制同一工作目录是否允许并行。
+- **多 key / 多账号隔离（lanes）**：每个工人永久绑定一条 lane（对应一个 Codex model provider / key），A lane 配额暂停时新 A 任务排队等待并只恢复自己的原 thread；B lane 不会接管，且可独立工作。
+- **并发可调**：本地队列 + 并发闸门，每个 lane 默认 1；可按 lane / provider / model 设置上限，并控制同一工作目录是否允许并行。
 - **零 npm 依赖**：只用 Node.js 内置模块；不修改系统 `~/.codex/config.toml`，不读取或写入任何模型 API Key。
 - **脱敏日志与错误摘要**：输出/日志对常见密钥格式做遮盖；仍请不要把真实凭据放进任务提示词或项目文件。
 
@@ -111,7 +112,7 @@ handoffctl start --prompt-file ./task-b.md --cwd "D:/work/b" --json
 handoffctl wait <worker-id> --timeout 30 --json
 ```
 
-默认 `concurrency.default = 1`。可调：
+默认 `concurrency.default = 1`（**按 lane 计数**；未配置 lanes 时就是默认 lane）。可调：
 
 ```sh
 handoffctl config set concurrency.default 2
@@ -120,7 +121,79 @@ handoffctl config set concurrency.models '{"pirten/gpt-6.3-astra": 2}'
 handoffctl config set concurrency.sameWorkspaceParallel false
 ```
 
-超限的工人进入 `queued`，有槽位后自动启动。生效上限优先级：`providers` > `models` > `default`。`sameWorkspaceParallel=false` 时同一工作目录同时只允许一个活跃工人。
+超限的工人进入 `queued`，有槽位后自动启动。单个 lane 的上限优先级：`lanes.<lane>.concurrency` > `concurrency.providers` > `concurrency.models` > `concurrency.default`。`sameWorkspaceParallel=false` 时同一工作目录（跨 lane 也算）同时只允许一个活跃工人。
+
+## 多 key / 多账号隔离（lanes）
+
+### handoffctl 如何选择 Pirten
+
+handoffctl 自己不保存 API Key，也不直接选择 Magpie 内部账号；它把以下两个字段传给 Codex `app-server` 的 `thread/start`（以及恢复时的 `thread/resume`）：
+
+- `worker.provider` → Codex 配置里的 `model_providers.<id>`；
+- `worker.model` → 该 provider 的模型 id。
+
+因此，**一个 Codex `model_provider` 必须只对应一把 key / 一个账号池**。如果你有两把 Pirten key，请分别建两个 Codex provider 和两条 handoffctl lane，而不是让两条 lane 共用同一个 provider。
+
+### 第一步：在 Codex 里准备两个独立 provider
+
+**方式 A：让 Codex 直连两把 Pirten key（最直接、隔离最硬）**
+
+在 `~/.codex/config.toml` 里增加两个 provider（环境变量名只是示例，不要把真实 key 写进仓库或本配置）：
+
+```toml
+[model_providers.pirten_a]
+name = "Pirten A"
+base_url = "https://free.pirten.com/v1"
+wire_api = "responses"
+env_key = "PIRTEN_A_API_KEY"
+requires_openai_auth = false
+
+[model_providers.pirten_b]
+name = "Pirten B"
+base_url = "https://free.pirten.com/v1"
+wire_api = "responses"
+env_key = "PIRTEN_B_API_KEY"
+requires_openai_auth = false
+```
+
+在启动 handoffctl 守护进程的 shell 里设置 `PIRTEN_A_API_KEY` / `PIRTEN_B_API_KEY`（不要在聊天、仓库或日志里出现它们的值）。如果修改了环境变量，需要先 `handoffctl daemon stop` 再让 CLI 自动拉起新守护进程，新的工人进程才能继承。
+
+> 具体 `base_url`、`wire_api`、是否需要 `requires_openai_auth`、以及模型 id（如 `gpt-6.3-astra` 还是带前缀）请按你当前可用的 Codex provider 配置照抄并核对。也可以继续走 Magpie（方式 B）。
+
+**方式 B：仍走 Magpie，但在 Magpie 里为每把 key 建独立 provider**
+
+在 Magpie 中分别创建两个自定义 provider（例如 `pirten_a`、`pirten_b`），每个只填一把 Pirten key（不要把它们合并进同一个账号池，否则 Magpie 可能把某个会话切到另一把 key）。然后在 Codex 里为它们各建一个指向本地 Magpie 网关的 `model_providers` 条目。此时模型字符串应带各自 Magpie provider 前缀，例如 `pirten_a/gpt-6.3-astra` / `pirten_b/gpt-6.3-astra`（以 `magpie models` 实际列出的为准）。
+
+### 第二步：在 handoffctl 配置两条 lane
+
+```sh
+handoffctl config set lanes '{
+  "A": { "provider": "pirten_a", "model": "gpt-6.3-astra", "concurrency": 1 },
+  "B": { "provider": "pirten_b", "model": "gpt-6.3-astra", "concurrency": 1 }
+}'
+```
+
+（如果走 Magpie 且模型是带前缀的，把 `model` 换成 `pirten_a/gpt-6.3-astra` / `pirten_b/gpt-6.3-astra`。）
+
+派发时必须显式指定 lane：
+
+```sh
+handoffctl start --lane A --prompt-file ./task-a.md --cwd "D:/work/a" --json
+handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
+```
+
+不传 `--lane` 时使用 `default` lane（读取 `worker.provider` / `worker.model`；也可以在 `lanes.default` 里自定义）。传了 `--lane` 又传 `--provider`/`--model` 会报错，避免误改 lane 指向。
+
+### lane 的隔离保证
+
+- worker 创建时固定 `lane`、`provider`、`model`，运行和 `thread/resume` 全过程不改变。
+- **A lane 有 worker 因配额暂停时**：
+  - 它的原 worker 保留 `threadId`，到 `pausedUntil` 后只恢复它自己的原会话（`thread/resume`）；
+  - 新的 A lane 任务保持 `queued`，不会拿到 B 的 key 上执行，也不会创建替代会话；
+  - B lane 只执行显式指派给 B 的任务（`--lane B`），调度器不提供自动跨 lane 故障转移/迁移命令。
+- `status/result` 的 worker 记录包含 `lane`、`provider`、`model`，便于审计。
+- 每个 lane 有自己的并发上限；`concurrency.default` 是**每个 lane** 的默认上限，不是全局总上限。同一工作目录的防并行检查仍是跨 lane 的。
+- 运行中不要手动改动 Codex 里 `pirten_a` 的 key/base_url 指向；若改了 provider 配置，旧 thread 的服务端引用可能与账号绑定而失效。
 
 ## 工人结果契约
 
@@ -129,6 +202,9 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 ```json
 {
   "id": "w-...",
+  "lane": "A",
+  "provider": "pirten_a",
+  "model": "gpt-6.3-astra",
   "state": "awaiting_supervisor",
   "trigger": "item_threshold | token_threshold | hard_interrupt | timeout | turn_completed",
   "outcomeStatus": "completed | handoff_ready",
@@ -200,6 +276,7 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 | `worker.fallbackHandoff` | `true` | 到阈值/超时仍没写交接单时，自动生成脱敏兜底 `HANDOFF.md` |
 | `worker.appServerCommand` / `worker.appServerArgs` | 空 | 仅用于测试或自定义 app-server 启动命令；为空时自动发现原生 Codex 可执行文件 |
 | `concurrency.*` | 见上 | 并发上限与同目录限制 |
+| `lanes` | `{}` | 按 key/provider 隔离的通道：`{ "<lane>": { "provider": "<Codex model_provider>", "model": "<model id>", "concurrency": 1 } }`；启动时用 `start --lane <lane>` |
 
 配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`config set` 的值按 JSON 解析，不能解析则当字符串。
 
@@ -224,7 +301,7 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.1.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.2.0，本仓库的自动化测试全部使用离线 mock app-server；没有在仓库内附带真实网关集成测试或“智商检测”。
 - 工作目录、模型与 provider 需要在 `~/.codex/config.toml`（或运行环境中）已合法配置；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -234,7 +311,7 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

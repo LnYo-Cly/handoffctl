@@ -16,7 +16,7 @@ USAGE
   handoffctl <command> [options]
 
 WORKERS
-  start --prompt-file <file> [--cwd <dir>] [--title <text>] [--model <id>] [--provider <id>]
+  start --prompt-file <file> [--cwd <dir>] [--lane <id>] [--title <text>] [--model <id>] [--provider <id>]
         [--soft-items N] [--hard-items N] [--soft-tokens N] [--hard-tokens N] [--json]
   status [<worker-id>] [--json]
   list [--limit N] [--json]
@@ -110,7 +110,7 @@ function overridesFromFlags(flags) {
 function printWorkerBrief(w) {
   const m = w.metrics || {}
   const lines = [
-    `${w.id}  state=${w.state}  ${w.title || ''}`,
+    `${w.id}  state=${w.state}  lane=${w.lane || 'default'}  ${w.title || ''}`,
     `  cwd=${w.cwd}`,
     `  model=${w.provider}/${w.model}  metrics: items=${m.historyItems ?? 0} (soft ${m.softItems}/${m.hardItems})  tokens=${m.inputTokens ?? 0} (soft ${m.softInputTokens}/${m.hardInputTokens})  apiCalls≈${m.apiCalls ?? 0}  resumed=${m.resumedCount ?? 0}`,
   ]
@@ -167,7 +167,7 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.1.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.2.0\n'); return }
 
   if (cmd === 'start') {
     let prompt
@@ -178,7 +178,7 @@ export async function main(argv) {
     const cwd = path.resolve(flags.cwd || process.cwd())
     await ensureDaemon(home)
     const worker = await requestDaemon(home, 'start', {
-      prompt, cwd, title: flags.title || undefined, overrides: overridesFromFlags(flags),
+      prompt, cwd, lane: flags.lane || undefined, title: flags.title || undefined, overrides: overridesFromFlags(flags),
     }, 30000)
     if (flags.json) printJson(worker)
     else {

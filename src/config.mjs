@@ -34,6 +34,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     models: {},
     sameWorkspaceParallel: false,
   },
+  // Per-key/provider lanes. Each lane is an independent queue and account boundary.
+  // Example: { "A": { "provider": "pirten_a", "model": "gpt-6.3-astra", "concurrency": 1 } }
+  lanes: {},
   quotaPause: {
     enabled: true,
     autoResume: true,
@@ -110,6 +113,14 @@ export function normalizeConfig(input = {}) {
   for (const mapName of ['providers', 'models']) {
     if (!isPlainObject(c[mapName])) throw new Error(`concurrency.${mapName} must be an object`)
     for (const [k, v] of Object.entries(c[mapName])) requirePositiveInt(v, `concurrency.${mapName}.${k}`)
+  }
+  if (!isPlainObject(cfg.lanes)) throw new Error('lanes must be an object')
+  for (const [laneId, lane] of Object.entries(cfg.lanes)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(laneId)) throw new Error(`invalid lane id: ${laneId}`)
+    if (!isPlainObject(lane)) throw new Error(`lane ${laneId} must be an object`)
+    requireNonEmptyString(lane.provider, `lanes.${laneId}.provider`)
+    requireNonEmptyString(lane.model, `lanes.${laneId}.model`)
+    if (lane.concurrency !== undefined) requirePositiveInt(lane.concurrency, `lanes.${laneId}.concurrency`)
   }
 
   const q = cfg.quotaPause
