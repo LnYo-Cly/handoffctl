@@ -318,6 +318,14 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 - `worker.log`、`last-message.txt`、`diff.patch`、`prompt.txt` 属于本地状态，可能包含你的任务内容与代码，请勿提交到公开仓库（`.gitignore` 已忽略 `.handoffctl/`，但请不要把 `~/.handoffctl` 复制进仓库）。
 - 日志和错误消息会对常见凭据格式做遮盖，但不能保证 100% 识别所有自定义格式；不要让任务提示词包含真实凭据，也不要要求工人打印 `.env` 或私钥文件。
 
+## 与 `/harness-ceo` / Harness Anything 的关系
+
+- 两者不在同一层：`harness-ceo` 负责 Harness Anything 的任务生命周期、`ha task`、worktree、委托、验收与合并；`handoffctl` 只是一个受限模型工人的有界执行/交接工具。
+- 在已接入 Harness Anything 且由 `/harness-ceo` 管理的任务里，默认遵循 `harness-ceo` 的 `ha` 流程，不要用 `handoffctl start` 擅自替换 `ha agent run` 或绕过受管工作树。
+- 不要让 handoffctl 工人与 Harness worker 或其他 Agent 同时写同一目录；handoffctl 的同目录锁只覆盖它自己的工人。
+- handoffctl 的结果不会自动写入 Harness ledger；如果确需作为某个 `ha` 任务的底层执行器，需要由任务 owner 自行记录产物与验收证据。
+- 非 Harness 项目或未被 Harness 管理的独立长任务可独立使用，skills 名称和状态目录不重叠（`~/.handoffctl` vs Harness 数据）。
+
 ## 已知边界
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
