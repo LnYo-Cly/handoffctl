@@ -211,7 +211,7 @@ export class WorkerRunner {
     })
     this.appendLog(`app-server spawned pid=${child.pid}`)
     await this.client.request('initialize', {
-      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.6.0' },
+      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.6.1' },
       capabilities: { experimentalApi: true },
     }, 30000)
     this.client.notify('initialized')
@@ -258,6 +258,8 @@ export class WorkerRunner {
         const window = Number(params?.tokenUsage?.modelContextWindow || 0)
         if (Number.isFinite(window) && window > 0) this.worker.metrics.modelContextWindow = window
         this.worker.metrics.apiCalls = Number(this.worker.metrics.apiCalls || 0) + 1
+        // Each token-usage update represents one assistant completion, including tool-call-only responses.
+        this.worker.metrics.assistantMessages = this.worker.metrics.apiCalls
         this.persist()
         void this.maybeThreshold()
       }
@@ -271,7 +273,7 @@ export class WorkerRunner {
         this.worker.metrics.historyItems = Number(this.worker.metrics.historyItems || 0) + 1
       }
       if (item.type === 'agentMessage') {
-        this.worker.metrics.assistantMessages = Number(this.worker.metrics.assistantMessages || 0) + 1
+        this.worker.metrics.agentMessages = Number(this.worker.metrics.agentMessages || 0) + 1
         if (typeof item.text === 'string') this.lastAgentMessage = item.text
       }
       this.persist()

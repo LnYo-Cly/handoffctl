@@ -127,6 +127,17 @@ function startScenario(state, cwd, scenario) {
       emitItem(state, { type: 'agentMessage', text: 'MOCK_HARD_WAITING_FOR_INTERRUPT' })
       return
     }
+    if (scenario === 'MULTI') {
+      // One user turn with two assistant completions: first one only calls a tool, second answers.
+      usage(state, 100)
+      emitItem(state, { type: 'commandExecution', command: 'mock-step-1', status: 'completed' })
+      later(() => {
+        usage(state, 200)
+        emitItem(state, { type: 'agentMessage', text: 'MOCK_MULTI_DONE' })
+        later(() => complete(state, 'completed'), 30)
+      }, 40)
+      return
+    }
     // NORMAL / SLOW
     usage(state, 1234)
     emitItem(state, { type: 'commandExecution', command: 'mock-step-1', status: 'completed' })

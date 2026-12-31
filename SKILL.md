@@ -139,7 +139,7 @@ handoffctl show <id> last-message
 - `historyItems` 计 `userMessage`、`agentMessage`、各类工具/结果项（不含 `reasoning`），是本地保守估计；`inputTokens` 来自 Codex 的 `thread/tokenUsage/updated` 最近输入值。
 - 配额耗尽时**不要**把 `paused_*` 当作失败或重新派发替换工人；等它自动恢复原会话。若配置关闭了自动恢复，用 `handoffctl resume <id> --json`。
 - 多 key 隔离：每条 lane 有自己的队列与并发；A lane 有暂停时，新的 A 任务会保持 `queued`，只等待 A 恢复，不会被调度到 B lane。`wait` 返回的 worker 里可核对 `lane/provider/model/threadId`。
-- **会话最低/最高助手消息数**：默认 `session.minAssistantMessages=15`、`session.maxAssistantMessages=100`。助手消息按 `agentMessage` 计数并跨任务段累计。低于最低值时会话状态变为 `awaiting_continuation`，**保持原 app-server 进程、原 thread，并继续占用并发槽**；必须用 `continue` 给同一会话追加任务，直到达到最低值才允许关闭。达到最高值时以 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 关闭，不能再续。不要为了绕过未达标的会话而改用另一条 lane 或新 key，除非用户明确要求新建另一个独立任务。
+- **会话最低/最高助手消息数**：默认 `session.minAssistantMessages=15`、`session.maxAssistantMessages=100`。助手消息按**助手 completion**（`thread/tokenUsage/updated` / `assistantMessages`，包含只调用工具的助手回复）计数并跨任务段累计；**工具返回不算助手消息**，`agentMessages` 只是可见文本条数，不能拿来当轮数。低于最低值时会话状态变为 `awaiting_continuation`，**保持原 app-server 进程、原 thread，并继续占用并发槽**；必须用 `continue` 给同一会话追加任务，直到达到最低值才允许关闭。达到最高值时以 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 关闭，不能再续。不要为了绕过未达标的会话而改用另一条 lane 或新 key，除非用户明确要求新建另一个独立任务。
 - `awaiting_continuation` 不是失败，也不是“已完成可归档”；它只是等待你派下一段任务。
 - 并发控制：
   ```sh

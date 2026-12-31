@@ -69,7 +69,11 @@ export class Daemon {
   recover() {
     for (const meta of this.store.loadAll()) {
       const worker = { ...meta }
-      worker.metrics = { historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0, turnsStarted: 0, resumedCount: 0, ...(meta.metrics || {}) }
+      const metaMetrics = meta.metrics || {}
+      worker.metrics = { historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0, agentMessages: 0, turnsStarted: 0, resumedCount: 0, ...metaMetrics }
+      // Backward compatibility with v0.6.0 records, where assistantMessages counted visible agentMessage only.
+      if (metaMetrics.agentMessages === undefined) worker.metrics.agentMessages = Number(metaMetrics.assistantMessages || 0)
+      worker.metrics.assistantMessages = Math.max(Number(worker.metrics.assistantMessages || 0), Number(worker.metrics.apiCalls || 0))
       worker.pendingResume = Boolean(meta.pendingResume)
       this.workers.set(worker.id, worker)
       if (ACTIVE_STATES.has(worker.state)) {
@@ -229,6 +233,7 @@ export class Daemon {
     const maxAssistantMessages = Number(sessionCfg.maxAssistantMessages ?? 100)
     out.session = {
       assistantMessages,
+      agentMessages: Number(worker.metrics?.agentMessages || 0),
       minAssistantMessages,
       maxAssistantMessages,
       belowMinimum: assistantMessages < minAssistantMessages,
@@ -282,7 +287,7 @@ export class Daemon {
       stopRequested: false,
       segmentCount: 1,
       metrics: {
-        historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0,
+        historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0, agentMessages: 0,
         turnsStarted: 0, resumedCount: 0, modelContextWindow: null,
         softItems: cfg.worker.softItems, hardItems: cfg.worker.hardItems,
         softInputTokens: cfg.worker.softInputTokens, hardInputTokens: cfg.worker.hardInputTokens,

@@ -123,7 +123,7 @@ function printWorkerBrief(w) {
     `${w.id}  state=${w.state}  lane=${w.lane || 'default'}  ${w.title || ''}`,
     `  cwd=${w.cwd}`,
     `  model=${w.provider}/${w.model}  metrics: items=${m.historyItems ?? 0} (soft ${m.softItems}/${m.hardItems})  tokens=${m.inputTokens ?? 0} (soft ${m.softInputTokens}/${m.hardInputTokens})  apiCalls≈${m.apiCalls ?? 0}  resumed=${m.resumedCount ?? 0}`,
-    `  session: assistantMessages=${s.assistantMessages ?? m.assistantMessages ?? 0} (min ${s.minAssistantMessages ?? '?'} / max ${s.maxAssistantMessages ?? '?'})  belowMinimum=${Boolean(s.belowMinimum)}  open=${Boolean(s.open)}`,
+    `  session: assistantMessages=${s.assistantMessages ?? m.assistantMessages ?? 0} (min ${s.minAssistantMessages ?? '?'} / max ${s.maxAssistantMessages ?? '?'})  agentMessages=${s.agentMessages ?? m.agentMessages ?? 0}  belowMinimum=${Boolean(s.belowMinimum)}  open=${Boolean(s.open)}`,
   ]
   if (w.state === 'awaiting_continuation') lines.push(`  next: handoffctl continue ${w.id} --prompt-file <next-task.md> --json`)
   if (w.trigger) lines.push(`  trigger=${w.trigger}`)
@@ -179,7 +179,7 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.6.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.6.1\n'); return }
 
   if (cmd === 'setup') {
     const wantsNonInteractive = flags['non-interactive'] === true || flags.mode || flags.lanes || flags.provider || flags.model

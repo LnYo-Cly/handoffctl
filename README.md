@@ -153,6 +153,7 @@ handoffctl steer <worker-id> --prompt-file ./next-task.md --json
 {
   "session": {
     "assistantMessages": 7,
+    "agentMessages": 3,
     "minAssistantMessages": 15,
     "maxAssistantMessages": 100,
     "belowMinimum": true,
@@ -199,7 +200,8 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 { "session": { "minAssistantMessages": 15, "maxAssistantMessages": 100 } }
 ```
 
-- `metrics.assistantMessages` 按 app-server `item/completed` 中 `type=agentMessage` 累计（每次助手消息 +1），跨同一 thread 的多个任务段保留。
+- `metrics.assistantMessages` 按**助手 completion** 累计：每次模型返回一条 assistant 回复 +1，**包括只调用工具、没有可见文本的助手回复**；工具返回（tool result）不算助手消息。实现上与 `thread/tokenUsage/updated` 的次数（`apiCalls`）同步，跨同一 thread 的多个任务段保留。
+- `metrics.agentMessages` 是 `item/completed` 中 `type=agentMessage` 的可见助手文本条数，**不等于**助手消息轮数；一个 turn 中可能有多轮“助手 tool_call + 工具返回”，最后才出现一条可见文本。
 - 一个任务段正常结束（或阈值/软收口结束）后：
   - `assistantMessages < minAssistantMessages`：状态为 `awaiting_continuation`，**不关闭 app-server、不结束 thread、不释放并发槽**。主控必须用 `handoffctl continue <id> --prompt-file ...` 再派任务激活它；
   - `minAssistantMessages <= assistantMessages < maxAssistantMessages`：正常关闭会话，状态 `awaiting_supervisor`，释放并发槽；
@@ -297,6 +299,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
   "outcomeStatus": "completed | handoff_ready | session_limit",
   "session": {
     "assistantMessages": 15,
+    "agentMessages": 9,
     "minAssistantMessages": 15,
     "maxAssistantMessages": 100,
     "belowMinimum": false,
@@ -307,7 +310,8 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
     "historyItems": 61,
     "inputTokens": 183240,
     "apiCalls": 40,
-    "assistantMessages": 15,
+    "assistantMessages": 40,
+    "agentMessages": 9,
     "turnsStarted": 4,
     "softItems": 82,
     "hardItems": 93,
@@ -330,7 +334,10 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 - `historyItems`：Codex app-server `item/completed` 中计入的历史项：`userMessage`、`agentMessage`、`commandExecution`、`fileChange`、`mcpToolCall`、`functionCallOutput` 等；**不含** `reasoning`。可在 `worker.countedItemTypes` 调整。
 - `inputTokens`：`thread/tokenUsage/updated` 的最近一次 `last.inputTokens`（包含 instructions/tools/历史）。
 - `apiCalls`：`thread/tokenUsage/updated` 事件次数（模型请求次数近似值）。
-- `assistantMessages`：`item/completed` 中 `agentMessage` 的次数；用于会话最低/最高轮数闸门。一个 turn 可能产生多条助手消息。
+- `assistantMessages`：助手回复/模型 completion 次数（含只调用工具的助手回复），与 `apiCalls` 同源；用于会话最低/最高轮数闸门。**tool 返回不算助手消息**。
+- `agentMessages`：`item/completed` 中 `agentMessage` 的可见文本条数。仅用于观察“有多少条可见助手文本”，不参与会话轮数闸门。
+
+为什么不用 `historyItems` 当助手轮数：一次“助手调用工具 → 工具返回”在上下文里是 **1 条 assistant 消息 + 1 条 tool 消息**（`historyItems` 会把两者及更多内部项都计入），所以 `historyItems` 通常约为助手消息数的 2 倍以上，且用户消息、系统提示、推理/工具项都会影响它。助手限制应按 assistant completion 计，不能按 `historyItems` 或 `agentMessage` 可见文本计。
 
 这些是本地对上游口径的保守估计；**硬阈值留了余量**，但上游若对计数口径有差异，仍以实际错误为准。不要把 82/93 直接改成 100/100。
 
@@ -410,7 +417,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.6.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.6.1，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
 - `setup` 可代为创建并写入 Codex provider；除此之外工作目录/模型/provider 仍需要 Codex CLI 与 `~/.codex/config.toml`（或运行环境）合法可用；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -420,7 +427,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、**助手消息低于最低值时保持同一 thread/进程并占用并发槽、`continue` 续派、达到最高值 `session_limit`、守护进程重启后同一 thread 恢复、低于最低值时拒绝普通 stop**、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、**助手消息低于最低值时保持同一 thread/进程并占用并发槽、`continue` 续派、仅 tool-call 的助手 completion 也计入轮数、达到最高值 `session_limit`、守护进程重启后同一 thread 恢复、低于最低值时拒绝普通 stop**、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

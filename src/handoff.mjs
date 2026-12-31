@@ -173,6 +173,7 @@ export function collectArtifacts({ worker, cfg, store, trigger, outcomeStatus, e
     },
     session: {
       assistantMessages: Number(worker.metrics?.assistantMessages || 0),
+      agentMessages: Number(worker.metrics?.agentMessages || 0),
       minAssistantMessages: cfg.session.minAssistantMessages,
       maxAssistantMessages: cfg.session.maxAssistantMessages,
       belowMinimum: Number(worker.metrics?.assistantMessages || 0) < cfg.session.minAssistantMessages,

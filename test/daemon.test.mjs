@@ -289,6 +289,24 @@ test('session below minimum assistant messages keeps its slot and continues in t
   })
 })
 
+test('assistant message gate counts tool-call assistant completions, not tool outputs or visible text only', async (t) => {
+  await withDaemon(t, () => {}, async ({ home, work }) => {
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:MULTI] one user turn with a tool-call assistant step and a final answer', cwd: work,
+      overrides: { minAssistantMessages: 2 },
+    })
+    const done = await waitState(home, a.id, ['awaiting_supervisor', 'awaiting_continuation', 'failed'], 8000)
+    assert.equal(done.state, 'awaiting_supervisor')
+    assert.equal(done.metrics.apiCalls, 2)
+    assert.equal(done.metrics.assistantMessages, 2)
+    assert.equal(done.metrics.agentMessages, 1)
+    assert.equal(done.session.assistantMessages, 2)
+    assert.equal(done.session.agentMessages, 1)
+    assert.equal(done.session.belowMinimum, false)
+    assert.equal(done.metrics.turnsStarted, 1)
+  })
+})
+
 test('session at max assistant messages closes as session_limit and refuses another continuation', async (t) => {
   await withDaemon(t, () => {}, async ({ home, work }) => {
     const a = await requestDaemon(home, 'start', {
