@@ -25,16 +25,25 @@ description: >-
 - `handoffctl` 的 worker 结果**不会自动进入 Harness ledger**。若用户明确要求在一个 Harness 任务里用 handoffctl 作为底层执行器，仍然由 `harness-ceo` 那条任务记录负责该任务，并由主控把产物、验收与结果手工记到对应 `ha` 任务上；否则按未接入 Harness 的独立工具使用。
 - 非 Harness 项目、或没有 `/harness-ceo` 在管的独立长任务：正常使用本技能，互不相关。
 
-## 0. 首次使用先引导用户创建运行方式
+## 0. 首次使用：由主控通过对话完成配置，不让用户敲 CLI
 
-如果 `handoffctl config show --json` 里还是默认的单通道或 `lanes` 为空，且用户还没配过：
+人类不需要认识 `handoffctl` 命令；**所有 CLI 都由你（主控 Agent）调用**。用户只在对话里回答选择即可。
 
-1. 先告诉用户：**“请在终端运行 `handoffctl setup`”**，按向导选择单通道或多 key 通道（每条 lane 填 provider id、模型 id、并发），确认保存。**如果用户完全没有配置过 Codex provider，向导会继续引导新增 provider：base_url → env_key → API Key（不回显，可保存本机 secrets 或环境变量）→ `GET /v1/models` 选模型 → `wire_api=responses` → 写入 `~/.codex/config.toml`（自动备份）**。
-2. `setup` 是交互式向导，需要用户在自己的真实终端回答；不要用非交互工具反复调用它。
-3. 若用户不方便自己运行，就先用一句话问清：单通道还是多 key？每条 lane 的 provider id / 模型 id / 并发是多少？然后用 `handoffctl config set ...` 代为写入并 `handoffctl config show --json` 复核。
-4. **不要向用户索要或记录 API Key 明文**；让用户自己在终端向导里输入（不回显），或自行设置环境变量。Key 只应存在于用户自己的环境变量 / `~/.handoffctl/secrets.json` / Magpie 配置中，绝不写进任务书、仓库或 `config.json`。
-
-配置好后再进入下面的派发流程。
+1. 先由你运行 `handoffctl config show --json` 并读取 `~/.codex/config.toml` 的 provider 列表（`handoffctl setup --non-interactive` 会检查；也可读 `setup.mjs` 解析结果），确认是否已有可用的 Codex provider。
+2. **已有 provider 时**（常见）：在对话里问用户（一次问清）：
+   - 单通道还是多通道？
+   - 单通道：选哪个 provider / 模型？多通道：每条 lane 的名称、provider、模型、并发；
+   - 阈值用默认（82/93、200000/232000）还是自定义？
+   然后用非交互方式落盘，**不要让用户打开终端**：
+   ```sh
+   handoffctl setup --non-interactive --mode single --provider pirten --model pirten/gpt-6.3-astra --json
+   # 或多通道：
+   handoffctl setup --non-interactive --lanes '{"A":{"provider":"pirten_a","model":"pirten_a/gpt-6.3-astra","concurrency":1},"B":{"provider":"pirten_b","model":"pirten_b/gpt-6.3-astra","concurrency":1}}' --json
+   ```
+   也可用 `handoffctl config set ...`；保存后用 `handoffctl config show --json` 复核，并检查 `warnings`（未知 provider）。
+3. **完全没有 provider 的新用户**：不要让对方复制粘贴一串 CLI。你在对话里问清：单通道还是多通道、provider id、base_url、模型、并发；API Key **不要在聊天里让用户发送明文**。让用户通过 Codex/Magpie 自己的登录界面/环境变量提供，或在用户方便时运行一次交互式 `handoffctl setup`（本机私密输入，不回显，可保存到 `~/.handoffctl/secrets.json`）；之后你再用 `--non-interactive` 或 `config set` 完成配置。
+4. **不要向用户索要或记录 API Key 明文**；Key 只应存在于用户自己的环境变量 / `~/.handoffctl/secrets.json` / Magpie 配置中，绝不写进任务书、仓库或 `config.json`。
+5. 全部配置完成后，再进入下面的派发流程；正常使用过程中用户只需用自然语言和你沟通任务，不需要调用任何 CLI。
 
 ## 1. 派发前检查
 

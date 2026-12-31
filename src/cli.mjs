@@ -28,7 +28,7 @@ WORKERS
   stop <worker-id>
 
 CONFIG
-  setup
+  setup [--non-interactive --mode single|multi --provider <id> --model <id> --lanes '<json>']
   config [show] [--json]
   config get [dotted.key]
   config set <dotted.key> <value>
@@ -44,7 +44,7 @@ ENV
   HANDOFFCTL_CODEX_BIN native Codex executable override
 `
 
-const BOOL_FLAGS = new Set(['json', 'any', 'help', 'version', 'detached', 'full'])
+const BOOL_FLAGS = new Set(['json', 'any', 'help', 'version', 'detached', 'full', 'non-interactive'])
 
 export function parseArgv(argv) {
   const flags = {}
@@ -168,11 +168,53 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.4.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.5.0\n'); return }
 
   if (cmd === 'setup') {
+    const wantsNonInteractive = flags['non-interactive'] === true || flags.mode || flags.lanes || flags.provider || flags.model
+    if (wantsNonInteractive) {
+      const next = structuredClone(loadConfig(home))
+      if (flags.mode !== undefined && flags.mode !== 'single' && flags.mode !== 'multi') throw new Error('--mode must be single or multi')
+      if (flags.lanes !== undefined) {
+        let lanes
+        try { lanes = JSON.parse(flags.lanes) } catch { throw new Error('--lanes must be valid JSON, e.g. \'{"A":{"provider":"pirten_a","model":"gpt-6.3-astra","concurrency":1}}\'') }
+        next.lanes = lanes
+      } else if (flags.mode === 'multi') {
+        throw new Error('--mode multi requires --lanes JSON')
+      } else if (flags.provider !== undefined || flags.model !== undefined || flags.mode === 'single') {
+        if (flags.provider !== undefined) next.worker.provider = flags.provider
+        if (flags.model !== undefined) next.worker.model = flags.model
+        next.lanes = {}
+      }
+      for (const [flag, key] of [['soft-items', 'softItems'], ['hard-items', 'hardItems'], ['soft-tokens', 'softInputTokens'], ['hard-tokens', 'hardInputTokens']]) {
+        if (flags[flag] !== undefined) next.worker[key] = numberFlag(flags, flag)
+      }
+      const saved = saveConfig(next, home)
+      const { parseCodexProviders, codexConfigPath } = await import('./setup.mjs')
+      let knownProviders = []
+      try { knownProviders = parseCodexProviders(fs.readFileSync(codexConfigPath(), 'utf8')).map((p) => p.id) } catch {}
+      const used = new Set()
+      if (saved.lanes && Object.keys(saved.lanes).length > 0) for (const lane of Object.values(saved.lanes)) used.add(lane.provider)
+      else used.add(saved.worker.provider)
+      const warnings = [...used].filter((id) => !knownProviders.includes(id)).map((id) => `provider not found in Codex config: ${id}`)
+      const summary = {
+        saved: true, configPath: path.join(home, 'config.json'),
+        worker: { provider: saved.worker.provider, model: saved.worker.model },
+        lanes: saved.lanes,
+        thresholds: { softItems: saved.worker.softItems, hardItems: saved.worker.hardItems, softInputTokens: saved.worker.softInputTokens, hardInputTokens: saved.worker.hardInputTokens },
+        warnings,
+      }
+      if (flags.json) printJson(summary)
+      else {
+        process.stdout.write(`已保存配置：${summary.configPath}\n`)
+        if (saved.lanes && Object.keys(saved.lanes).length > 0) for (const [name, lane] of Object.entries(saved.lanes)) process.stdout.write(`  lane ${name}: ${lane.provider} / ${lane.model} concurrency=${lane.concurrency ?? 1}\n`)
+        else process.stdout.write(`  single: ${saved.worker.provider} / ${saved.worker.model}\n`)
+        for (const w of warnings) process.stdout.write(`警告：${w}\n`)
+      }
+      return
+    }
     if (!process.stdin.isTTY) {
-      throw new Error('setup 是交互向导，请在真实终端运行（不要在非交互 shell 中执行）。也可以使用 handoffctl config set lanes ...')
+      throw new Error('setup 交互向导需要 TTY；Agent 请使用 handoffctl setup --non-interactive --mode single|multi --json（或 handoffctl config set ...）')
     }
     const readline = await import('node:readline/promises')
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout })

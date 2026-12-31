@@ -82,7 +82,14 @@ handoffctl setup
    - 如选了本地保存密钥，写入 `~/.handoffctl/secrets.json`（仅本机，`.gitignore` 忽略 `.handoffctl/`）；handoffctl 启动工人时把其中的环境变量注入 Codex 子进程（shell 中已有同名变量时以 shell 为准）；
 7. 最后打印下一步的 `start / wait / result` 命令。
 
-> `setup` 必须在交互终端里运行。Agent 工具的非交互 shell 里无法回答提问；Agent 应先引导用户打开终端运行它，或按用户选项用 `handoffctl config set` 写入。
+> 交互式 `setup`（不带参数）必须在真实终端运行；Agent 工具的非交互 shell 请使用 `setup --non-interactive ...` 或 `config set`（见下一节）。
+
+> **日常使用不需要人类敲 CLI**：主控 Agent 可以先在对话里问清单通道/多通道、provider、模型、并发和阈值，然后由它自己执行非交互配置，例如：
+> ```sh
+> handoffctl setup --non-interactive --mode single --provider pirten --model pirten/gpt-6.3-astra --json
+> handoffctl setup --non-interactive --lanes '{"A":{"provider":"pirten_a","model":"gpt-6.3-astra","concurrency":1},"B":{"provider":"pirten_b","model":"gpt-6.3-astra","concurrency":1}}' --json
+> ```
+> 只有全新用户需要新建 provider 并输入 API Key 时，才需要在用户自己的终端运行一次交互式 `handoffctl setup`（或先通过 Codex/Magpie 登录）。SKILL.md 的“首次使用”一节是 Agent 的操作规范。
 
 ### 1) 手动确认/调整配置（进阶）
 
@@ -340,7 +347,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.4.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.5.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
 - `setup` 可代为创建并写入 Codex provider；除此之外工作目录/模型/provider 仍需要 Codex CLI 与 `~/.codex/config.toml`（或运行环境）合法可用；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -350,7 +357,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段）。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 
