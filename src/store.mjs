@@ -63,6 +63,21 @@ export class WorkerStore {
     try { return this.loadPrompt(id) } catch { return '' }
   }
 
+  segmentPromptPath(id, index) {
+    return path.join(this.workerDir(id), 'segments', `${String(index).padStart(4, '0')}.txt`)
+  }
+
+  saveSegmentPrompt(id, index, prompt) {
+    const file = this.segmentPromptPath(id, index)
+    ensureDir(path.dirname(file))
+    atomicWrite(file, prompt)
+    return file
+  }
+
+  loadSegmentPrompt(id, index) {
+    return fs.readFileSync(this.segmentPromptPath(id, index), 'utf8')
+  }
+
   saveResult(id, result) {
     ensureDir(this.workerDir(id))
     atomicWriteJson(path.join(this.workerDir(id), 'result.json'), result)

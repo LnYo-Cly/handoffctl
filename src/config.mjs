@@ -4,6 +4,12 @@ import path from 'node:path'
 import { atomicWrite, atomicWriteJson, ensureDir, readJson } from './util.mjs'
 
 export const DEFAULT_CONFIG = Object.freeze({
+  // One worker id is one persistent conversation/session and one concurrency unit.
+  // A normal task turn may not close the session before it has produced enough assistant messages.
+  session: {
+    minAssistantMessages: 15,
+    maxAssistantMessages: 100,
+  },
   worker: {
     provider: 'pirten',
     model: 'pirten/gpt-6.3-astra',
@@ -105,6 +111,14 @@ export function normalizeConfig(input = {}) {
   if (typeof w.appServerCommand !== 'string') throw new Error('worker.appServerCommand must be a string')
   if (!Array.isArray(w.appServerArgs) || w.appServerArgs.some((x) => typeof x !== 'string')) {
     throw new Error('worker.appServerArgs must be an array of strings')
+  }
+
+  const s = cfg.session
+  if (!isPlainObject(s)) throw new Error('session must be an object')
+  requirePositiveInt(s.minAssistantMessages, 'session.minAssistantMessages')
+  requirePositiveInt(s.maxAssistantMessages, 'session.maxAssistantMessages')
+  if (s.maxAssistantMessages < s.minAssistantMessages) {
+    throw new Error('session.maxAssistantMessages must be greater than or equal to session.minAssistantMessages')
   }
 
   const c = cfg.concurrency

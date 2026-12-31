@@ -2,10 +2,12 @@
 name: handoffctl
 description: >-
   Supervisor (non-Pirten model) workflow for dispatching bounded Codex workers through
-  handoffctl. Each worker runs one task on a limited gateway, stops at a soft/hard
-  threshold with HANDOFF.md, returns artifacts for supervision, and quota pauses are
-  resumed in the same thread after reset. Use when controlling long-running tasks on a
-  rate-limited/context-limited provider through any agent that has shell access.
+  handoffctl. Each worker is one persistent session and one concurrency unit: it runs
+  bounded task segments, cannot close before the minimum assistant-message count, is
+  continued in the same thread with `continue`, stops at a soft/hard threshold with
+  HANDOFF.md, and resumes quota pauses in the same thread after reset. Use when
+  controlling long-running tasks on a rate-limited/context-limited provider through any
+  agent that has shell access.
 ---
 
 # handoffctl 主控工作流
@@ -13,8 +15,8 @@ description: >-
 你是**主控（supervisor）**：负责理解用户目标、拆分任务、为每段工人写任务书、验收结果、决定下一步并和用户沟通。
 
 - **主控自己必须使用非受限模型**（不要用 `pirten/*` 模型）。
-- 你只通过 shell 执行 `handoffctl ... --json`；工人是 Codex `app-server` 中运行的一轮受限会话（默认模型 `pirten/gpt-6.3-astra`）。
-- 工人**不会**自动写下一段任务，也不会自行把任务转交给新的会话；每一段都由你决定。
+- 你只通过 shell 执行 `handoffctl ... --json`；一个 worker id 就是一个持续会话、也是一个并发单位（默认模型 `pirten/gpt-6.3-astra`）。
+- 工人**不会**自动写下一段任务，也不会自行把任务转交给新的会话；每一段都由你决定，但**未达到会话最低助手消息数时你不能关掉它，也绝不能用新 `start` 绕过它**。
 
 ## 与 /harness-ceo 及 Harness Anything 技能的关系
 
@@ -34,13 +36,14 @@ description: >-
    - 单通道还是多通道？
    - 单通道：选哪个 provider / 模型？多通道：每条 lane 的名称、provider、模型、并发；
    - 阈值用默认（82/93、200000/232000）还是自定义？
+   - 会话助手消息范围用默认（最少 15 / 最多 100）还是自定义？
    然后用非交互方式落盘，**不要让用户打开终端**：
    ```sh
    handoffctl setup --non-interactive --mode single --provider pirten --model pirten/gpt-6.3-astra --json
    # 或多通道：
    handoffctl setup --non-interactive --lanes '{"A":{"provider":"pirten_a","model":"pirten_a/gpt-6.3-astra","concurrency":1},"B":{"provider":"pirten_b","model":"pirten_b/gpt-6.3-astra","concurrency":1}}' --json
    ```
-   也可用 `handoffctl config set ...`；保存后用 `handoffctl config show --json` 复核，并检查 `warnings`（未知 provider）。
+   若用户要改会话助手消息范围，可在 `setup --non-interactive` 后加 `--min-assistant-messages N --max-assistant-messages N`，或事后 `handoffctl config set session.minAssistantMessages N` / `session.maxAssistantMessages N`。保存后用 `handoffctl config show --json` 复核，并检查 `warnings`（未知 provider）。
 3. **完全没有 provider 的新用户**：不要让对方复制粘贴一串 CLI。你在对话里问清：单通道还是多通道、provider id、base_url、模型、并发；API Key **不要在聊天里让用户发送明文**。让用户通过 Codex/Magpie 自己的登录界面/环境变量提供，或在用户方便时运行一次交互式 `handoffctl setup`（本机私密输入，不回显，可保存到 `~/.handoffctl/secrets.json`）；之后你再用 `--non-interactive` 或 `config set` 完成配置。
 4. **不要向用户索要或记录 API Key 明文**；Key 只应存在于用户自己的环境变量 / `~/.handoffctl/secrets.json` / Magpie 配置中，绝不写进任务书、仓库或 `config.json`。
 5. 全部配置完成后，再进入下面的派发流程；正常使用过程中用户只需用自然语言和你沟通任务，不需要调用任何 CLI。
@@ -79,7 +82,14 @@ handoffctl start --prompt-file "<task.md>" --cwd "<project dir>" --title "<简�
 
 记下返回的 `id`（例如 `w-20261230-123456-ab12cd`）。记录 `state`：`queued` 正常，等待调度。
 
-如需继续上一段同一项目，再写一份**新的**任务书并 `start` 一个新 worker；不要期待同一个 worker 自动续段。
+如需继续上一段同一项目，先看当前 worker 状态：
+
+- `state=awaiting_continuation`：**同一个会话还开着但助手消息数低于最低值**。写完下一份任务书后执行
+  ```sh
+  handoffctl continue <同一个-worker-id> --prompt-file "<next-task.md>" --json
+  ```
+  这会在同一 thread、同一并发槽里激活它。`steer` 是同一操作的别名。**不要 `start` 新 worker，也不要 `stop` 它。**
+- `state=awaiting_supervisor` 且会话已满足最低轮数（`session.open=false`）：本会话已关闭，下一段才是 `start` 新 worker。
 
 ## 3. 等待并判断状态
 
@@ -92,7 +102,8 @@ handoffctl wait <id> --timeout 30 --json
 | 情况 | 你要做什么 |
 |---|---|
 | `waitTimedOut: true`，`state=queued/running/handoff_requested/starting` | 可以继续等待（再调一次 `wait`），或处理别的任务后再查 `status <id>` |
-| `state=awaiting_supervisor` | 本段结束/到阈值，进入第 4 步验收 |
+| `state=awaiting_continuation` | 本段已结束，但 `session.assistantMessages < session.minAssistantMessages`。**会话未关闭、仍占用并发槽**。进入第 4 步验收本段，然后写下一份任务书，用 `handoffctl continue <id> --prompt-file ... --json` 继续同一会话；其他新 worker 此时排队是正常的，不要强停它来腾槽 |
+| `state=awaiting_supervisor` | 会话已达到最低轮数并关闭/释放槽（或达到最高轮数/失败），进入第 4 步验收；若 `trigger=max_assistant_messages` 或 `outcomeStatus=session_limit`，不能再续，应开新会话 |
 | `state=paused_quota` 或 `paused_rate_limit` | **不是失败**。工人保留了原会话，到 `pausedUntil` 后会自动恢复（同一 thread）。你可以先做别的非受限任务；稍后 `status <id>` 或 `wait <id>` 再看。不要为了“补上”而另派一个 Pirten 工人 |
 | `state=failed` | 看 `lastError` 与 `result.error`，决定修复环境/换任务/告知用户 |
 | `state=stopped` | 已停止（你或用户要求） |
@@ -115,9 +126,10 @@ handoffctl show <id> last-message
 - 如 `result.handoff.exists == false` 或 `diff` 不完整，按失败/返工处理；
 - 不要只相信 `HANDOFF.md` 或工人自述。
 
-然后由你决定：
+先看 `worker.session`：`assistantMessages`、`belowMinimum`、`atMaximum`、`open`。然后由你决定：
 
-- **继续**：根据验收结果写下一段任务书，`handoffctl start ... --json` 新 worker；
+- **续派同一会话**：若 `state=awaiting_continuation`（`session.belowMinimum=true`），写下一段任务书后 `handoffctl continue <id> --prompt-file ... --json`；不要新建 worker；
+- **新会话**：只有当本会话已 `awaiting_supervisor`（已达到最低轮数并关闭）且需要新的独立工作时，才 `handoffctl start ... --json`；
 - **返工**：在任务书里写明缺陷、期望行为、复现命令；
 - **结束**：向用户汇报实际结果、未解决问题与证据。
 
@@ -127,6 +139,8 @@ handoffctl show <id> last-message
 - `historyItems` 计 `userMessage`、`agentMessage`、各类工具/结果项（不含 `reasoning`），是本地保守估计；`inputTokens` 来自 Codex 的 `thread/tokenUsage/updated` 最近输入值。
 - 配额耗尽时**不要**把 `paused_*` 当作失败或重新派发替换工人；等它自动恢复原会话。若配置关闭了自动恢复，用 `handoffctl resume <id> --json`。
 - 多 key 隔离：每条 lane 有自己的队列与并发；A lane 有暂停时，新的 A 任务会保持 `queued`，只等待 A 恢复，不会被调度到 B lane。`wait` 返回的 worker 里可核对 `lane/provider/model/threadId`。
+- **会话最低/最高助手消息数**：默认 `session.minAssistantMessages=15`、`session.maxAssistantMessages=100`。助手消息按 `agentMessage` 计数并跨任务段累计。低于最低值时会话状态变为 `awaiting_continuation`，**保持原 app-server 进程、原 thread，并继续占用并发槽**；必须用 `continue` 给同一会话追加任务，直到达到最低值才允许关闭。达到最高值时以 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 关闭，不能再续。不要为了绕过未达标的会话而改用另一条 lane 或新 key，除非用户明确要求新建另一个独立任务。
+- `awaiting_continuation` 不是失败，也不是“已完成可归档”；它只是等待你派下一段任务。
 - 并发控制：
   ```sh
   handoffctl config get concurrency.default --json
@@ -140,4 +154,4 @@ handoffctl show <id> last-message
 - 绝不把真实 API Key、Token、密码、私钥、Cookie、认证头写进任务书、示例或提交的代码。
 - 不要让工人读取/打印 `.env`、`auth.json`、私钥等敏感文件；如必须处理配置示例，用明显占位符。
 - 恢复或续段时不要更换受限网关的 key/账号（可能触发引用无效）。
-- 若要删除/停止 worker：`handoffctl stop <id> --json`。
+- 不要在会话低于最低助手消息数时停止它：普通 `handoffctl stop <id>` 会被拒绝。只有用户明确要求紧急关闭时才用 `handoffctl stop <id> --force --json`；正常情况请用 `continue` 续派直到会话可以关闭。

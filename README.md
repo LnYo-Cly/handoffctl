@@ -6,9 +6,10 @@
 
 ## 设计目标
 
-- **主控只关心结果**：每段工人只执行一段任务，到阈值或完成后停在 `awaiting_supervisor`，不自动续跑、不自行决定下一步。
+- **主控只关心结果**：每段工人只执行一段任务，不自动写下一段、不自行决定下一步。会话达到最低助手消息数后才停在 `awaiting_supervisor`；未达到时不能关闭，必须由主控用 `continue` 在同一会话续派任务。
+- **会话 = 并发单位**：一个 worker id 就是一个持续会话。默认**助手消息最少 15 轮、最多 100 轮**；低于 15 轮时保留原 app-server 进程与 thread、继续占用并发槽，新的 `start` 只能排队，直到原会话补足轮数关闭或达到上限。
 - **两级阈值**：默认历史项 **82/93**、最近输入上下文 **200,000/232,000 tokens**；软阈值发 `turn/steer` 让工人收口并写 `HANDOFF.md`，硬阈值 `turn/interrupt` 强制止损，远低于 100 项 / 250K 硬上限。
-- **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId`，释放并发槽，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
+- **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId` 并封锁该 lane，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
 - **多 key / 多账号隔离（lanes）**：每个工人永久绑定一条 lane（对应一个 Codex model provider / key），A lane 配额暂停时新 A 任务排队等待并只恢复自己的原 thread；B lane 不会接管，且可独立工作。
 - **并发可调**：本地队列 + 并发闸门，每个 lane 默认 1；可按 lane / provider / model 设置上限，并控制同一工作目录是否允许并行。
 - **零 npm 依赖**：只用 Node.js 内置模块；不改写 `~/.codex/config.toml`（除非你在 `setup` 新增 provider 时明确确认，自动备份原文件）；API Key 默认不采集，如需本地保存只写用户私有 `~/.handoffctl/secrets.json`，不进仓库和 config.json。
@@ -101,6 +102,8 @@ handoffctl config set worker.softItems 82
 handoffctl config set worker.hardItems 93
 handoffctl config set worker.softInputTokens 200000
 handoffctl config set worker.hardInputTokens 232000
+handoffctl config set session.minAssistantMessages 15
+handoffctl config set session.maxAssistantMessages 100
 handoffctl config set concurrency.default 1
 handoffctl config set quotaPause.timezone "Asia/Shanghai"
 handoffctl config set quotaPause.defaultDailyResetTime "00:00"
@@ -111,6 +114,8 @@ handoffctl config set quotaPause.defaultDailyResetTime "00:00"
 ### 2) 写任务书并派发
 
 任务书由**主控自己**按上一段结果编写，内容应包含：本段目标、已知/待改文件、验收标准、验证命令、边界与禁止事项。
+
+`start` 创建的是**一个新会话**（一个 worker id = 一个会话 = 一个并发单位）。已有会话未达到最低助手消息数时不要另起新会话，应使用下一节的 `continue`。
 
 ```sh
 handoffctl start --prompt-file ./next-task.md --cwd "D:/work/my-project" --title "step 3" --json
@@ -127,9 +132,35 @@ handoffctl wait w-20261230-123456-ab12cd --timeout 30 --json
 
 - `waitTimedOut: true`：仍在 `queued / starting / running / handoff_requested`，继续 `wait` 或先做别的事。
 - `waitTimedOut: false` 且 `worker.state`：
-  - `awaiting_supervisor`：本段结束或到达阈值，需要主控验收；
+  - `awaiting_continuation`：本段已结束，但会话助手消息数还低于 `session.minAssistantMessages`（默认 15）。**会话没有关闭，仍占用并发槽**。主控验收本段后写下一份任务书，用 `handoffctl continue <id> --prompt-file ./next-task.md --json` 继续同一 thread；
+  - `awaiting_supervisor`：会话已达到最低轮数（或达到最高轮数 / 出错），已释放并发槽，需要主控验收；若 `trigger=max_assistant_messages` / `outcomeStatus=session_limit`，说明达到上限，需要新会话；
   - `paused_quota` / `paused_rate_limit`：**不是失败**，已暂停并保留原会话；
   - `failed` / `stopped`：失败或被停止。
+
+续派同一会话：
+
+```sh
+handoffctl continue <worker-id> --prompt-file ./next-task.md --json
+# 语义别名（同一会话处于 awaiting_continuation 时）：
+handoffctl steer <worker-id> --prompt-file ./next-task.md --json
+```
+
+`continue`/`steer` 会在**同一个 app-server 进程、同一个 thread、同一个并发槽**里启动下一段任务（空闲会话用 `turn/start` 继续同一 thread；Codex 的 `turn/steer` 只对活跃 turn 有效）。不会新建 session，也不会让排队的其它 worker 抢占。
+
+`session` 字段可在 `status/result/wait` 中核对：
+
+```json
+{
+  "session": {
+    "assistantMessages": 7,
+    "minAssistantMessages": 15,
+    "maxAssistantMessages": 100,
+    "belowMinimum": true,
+    "atMaximum": false,
+    "open": true
+  }
+}
+```
 
 ```sh
 handoffctl result <worker-id> --json          # 结果摘要、指标、工件路径
@@ -139,7 +170,7 @@ handoffctl show <worker-id> last-message      # 读最后一条完整模型回�
 handoffctl show <worker-id> prompt            # 读当时派发的任务书
 ```
 
-主控验收建议：**不要只看 `HANDOFF.md` 的自述**，结合 `git diff`、测试输出和实际交付物判断；然后由主控写新的任务书再 `start` 下一段。
+主控验收建议：**不要只看 `HANDOFF.md` 的自述**，结合 `git diff`、测试输出和实际交付物判断。若 worker 状态是 `awaiting_continuation`，写下一份任务书后 `continue` 同一 id；只有会话已关闭（`awaiting_supervisor` / `failed` / `stopped`）或确实要开始另一个独立会话时才 `start` 新 worker。
 
 ### 4) 并发
 
@@ -158,7 +189,26 @@ handoffctl config set concurrency.models '{"pirten/gpt-6.3-astra": 2}'
 handoffctl config set concurrency.sameWorkspaceParallel false
 ```
 
-超限的工人进入 `queued`，有槽位后自动启动。单个 lane 的上限优先级：`lanes.<lane>.concurrency` > `concurrency.providers` > `concurrency.models` > `concurrency.default`。`sameWorkspaceParallel=false` 时同一工作目录（跨 lane 也算）同时只允许一个活跃工人。
+超限的工人进入 `queued`，有槽位后自动启动。**`running`、`starting`、`handoff_requested` 和 `awaiting_continuation` 都占用并发槽**：会话低于最低助手消息数时即使 turn 已结束，也不会把槽让给其它 worker。单个 lane 的上限优先级：`lanes.<lane>.concurrency` > `concurrency.providers` > `concurrency.models` > `concurrency.default`。`sameWorkspaceParallel=false` 时同一工作目录（跨 lane 也算）同时只允许一个占用槽的会话。
+
+## 会话最低/最高助手消息轮数
+
+默认值：
+
+```json
+{ "session": { "minAssistantMessages": 15, "maxAssistantMessages": 100 } }
+```
+
+- `metrics.assistantMessages` 按 app-server `item/completed` 中 `type=agentMessage` 累计（每次助手消息 +1），跨同一 thread 的多个任务段保留。
+- 一个任务段正常结束（或阈值/软收口结束）后：
+  - `assistantMessages < minAssistantMessages`：状态为 `awaiting_continuation`，**不关闭 app-server、不结束 thread、不释放并发槽**。主控必须用 `handoffctl continue <id> --prompt-file ...` 再派任务激活它；
+  - `minAssistantMessages <= assistantMessages < maxAssistantMessages`：正常关闭会话，状态 `awaiting_supervisor`，释放并发槽；
+  - `assistantMessages >= maxAssistantMessages`：达到上限后中断当前 turn，状态仍是 `awaiting_supervisor`，但 `trigger=max_assistant_messages`、`outcomeStatus=session_limit`、`session.atMaximum=true`，不能再 `continue`，应新建会话。
+- 会话因配额暂停时保留原 thread；恢复后仍使用同一会话和同一 lane，助手消息计数继续累计。
+- 守护进程重启时，`awaiting_continuation` 会话仍保留（占用并发槽）；再次 `continue` 会用 `thread/resume` 恢复同一 thread。正在运行的 turn 仍按旧的恢复规则标记，不保证跨重启存活。
+- 正常 `stop` 在助手消息数低于最低值时会被拒绝；只有显式 `handoffctl stop <id> --force`（管理员强制关闭）才允许提前关闭。
+
+> 为什么 `continue` 在空闲会话内部用 `turn/start` 而不是协议里的 `turn/steer`：Codex app-server 的 `turn/steer` 要求 `expectedTurnId` 必须匹配**当前活跃 turn**；`awaiting_continuation` 是一个已完成的 turn，只能用同一 `threadId` 的 `turn/start` 拉起下一段。对主控语义相同：不换 session、不换并发槽，继续给原会话派任务。
 
 ## 多 key / 多账号隔离（lanes）
 
@@ -243,12 +293,22 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
   "provider": "pirten_a",
   "model": "gpt-6.3-astra",
   "state": "awaiting_supervisor",
-  "trigger": "item_threshold | token_threshold | hard_interrupt | timeout | turn_completed",
-  "outcomeStatus": "completed | handoff_ready",
+  "trigger": "item_threshold | token_threshold | hard_interrupt | timeout | turn_completed | max_assistant_messages",
+  "outcomeStatus": "completed | handoff_ready | session_limit",
+  "session": {
+    "assistantMessages": 15,
+    "minAssistantMessages": 15,
+    "maxAssistantMessages": 100,
+    "belowMinimum": false,
+    "atMaximum": false,
+    "open": false
+  },
   "metrics": {
     "historyItems": 61,
     "inputTokens": 183240,
     "apiCalls": 40,
+    "assistantMessages": 15,
+    "turnsStarted": 4,
     "softItems": 82,
     "hardItems": 93,
     "softInputTokens": 200000,
@@ -270,6 +330,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 - `historyItems`：Codex app-server `item/completed` 中计入的历史项：`userMessage`、`agentMessage`、`commandExecution`、`fileChange`、`mcpToolCall`、`functionCallOutput` 等；**不含** `reasoning`。可在 `worker.countedItemTypes` 调整。
 - `inputTokens`：`thread/tokenUsage/updated` 的最近一次 `last.inputTokens`（包含 instructions/tools/历史）。
 - `apiCalls`：`thread/tokenUsage/updated` 事件次数（模型请求次数近似值）。
+- `assistantMessages`：`item/completed` 中 `agentMessage` 的次数；用于会话最低/最高轮数闸门。一个 turn 可能产生多条助手消息。
 
 这些是本地对上游口径的保守估计；**硬阈值留了余量**，但上游若对计数口径有差异，仍以实际错误为准。不要把 82/93 直接改成 100/100。
 
@@ -278,7 +339,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 当 `turn/completed`（或 RPC 错误）表明额度用尽 / 限流时：
 
 1. 工人状态变为 `paused_quota` 或 `paused_rate_limit`，**不写失败结果、不归档旧会话、不新建会话**；
-2. 保存 `threadId`，释放并发槽；状态里的 `pausedUntil` 给出恢复时间；
+2. 保存 `threadId`，该 lane 保持封锁，不把 A lane 的槽分配给新的同 lane 任务（其他 lane 仍独立）；状态里的 `pausedUntil` 给出恢复时间；
 3. 恢复时间的确定顺序：错误文本里的 `resets_at` / `resets_in_seconds` / `retry-after` → 无提示时 quota 使用 `quotaPause.timezone` 的下一个 `defaultDailyResetTime`（外加 `graceSeconds`），rate limit 使用 `transientRateLimitSeconds`；
 4. 到点后自动重新排队，使用 Codex `thread/resume` 恢复**同一个会话**，发送“恢复继续”指令；
 5. `wait` 在暂停时会返回 `worker.state = paused_quota`，主控可以继续做别的（非受限模型的工作），之后再 `status` / `wait` 查看。
@@ -303,6 +364,8 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 | 键 | 默认 | 说明 |
 |---|---|---|
+| `session.minAssistantMessages` | `15` | 会话最低助手消息数；低于该值时不能关闭、继续占用并发 |
+| `session.maxAssistantMessages` | `100` | 会话最高助手消息数；达到后中断并关闭为 `session_limit` |
 | `worker.provider` / `worker.model` | `pirten` / `pirten/gpt-6.3-astra` | Codex `thread/start` 的 `modelProvider` 与 `model` |
 | `worker.softItems` / `worker.hardItems` | `82` / `93` | 历史项软/硬阈值 |
 | `worker.softInputTokens` / `worker.hardInputTokens` | `200000` / `232000` | 输入上下文软/硬阈值 |
@@ -315,16 +378,16 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 | `concurrency.*` | 见上 | 并发上限与同目录限制 |
 | `lanes` | `{}` | 按 key/provider 隔离的通道：`{ "<lane>": { "provider": "<Codex model_provider>", "model": "<model id>", "concurrency": 1 } }`；启动时用 `start --lane <lane>` |
 
-配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`config set` 的值按 JSON 解析，不能解析则当字符串。
+配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`start` 时可用 `--min-assistant-messages N` / `--max-assistant-messages N` 为单个会话覆盖默认值（仍会校验 `max >= min`）。`config set` 的值按 JSON 解析，不能解析则当字符串。
 
 ## 守护进程与状态
 
-- `handoffctl start/status/list/wait/result/stop/resume` 会自动拉起常驻守护进程（`daemon run`），通过本地 IPC（Windows 命名管道 / Unix socket）通信。
+- `handoffctl start/status/list/wait/result/stop/resume/continue` 会自动拉起常驻守护进程（`daemon run`），通过本地 IPC（Windows 命名管道 / Unix socket）通信。
 - 状态目录默认 `~/.handoffctl/`：
   - `config.json`、`daemon.log`、`daemon.json`
-  - `workers/<id>/meta.json`、`prompt.txt`、`result.json`
+  - `workers/<id>/meta.json`、`prompt.txt`（最新一段任务书）、`segments/0001.txt...`（每段任务书）、`result.json`
   - `workers/<id>/artifacts/`：`diff.patch`、`last-message.txt`、`handoff.snapshot.md`、`worker.log`
-- 守护进程重启时：`queued` 继续排队，`paused_*` 按 `pausedUntil` 继续恢复；**重启时正处在运行中的 worker 会被标为 `failed`**（保留 `threadId` 供排查）。
+- 守护进程重启时：`queued` 继续排队，`paused_*` 按 `pausedUntil` 继续恢复，`awaiting_continuation` 保持原状态并继续占用并发槽（之后 `continue` 用同一 thread 重新连接）；**重启时正处在运行中的 worker 会被标为 `failed`**（保留 `threadId` 供排查）。
 - 停止守护进程：`handoffctl daemon stop`。查看日志：`handoffctl daemon logs`。
 
 ## 安全与隐私
@@ -347,7 +410,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.5.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.6.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
 - `setup` 可代为创建并写入 Codex provider；除此之外工作目录/模型/provider 仍需要 Codex CLI 与 `~/.codex/config.toml`（或运行环境）合法可用；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -357,7 +420,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、**助手消息低于最低值时保持同一 thread/进程并占用并发槽、`continue` 续派、达到最高值 `session_limit`、守护进程重启后同一 thread 恢复、低于最低值时拒绝普通 stop**、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

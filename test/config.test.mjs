@@ -10,6 +10,8 @@ test('defaults reflect two-stage history-item and token thresholds', () => {
   assert.equal(c.worker.hardItems, 93)
   assert.equal(c.worker.softInputTokens, 200000)
   assert.equal(c.worker.hardInputTokens, 232000)
+  assert.equal(c.session.minAssistantMessages, 15)
+  assert.equal(c.session.maxAssistantMessages, 100)
   assert.equal(c.concurrency.default, 1)
   assert.equal(c.quotaPause.autoResume, true)
 })
@@ -22,6 +24,8 @@ test('threshold ordering and handoff path validation', () => {
   assert.throws(() => normalizeConfig({ quotaPause: { timezone: 'Not/AZone' } }))
   assert.throws(() => normalizeConfig({ lanes: { A: { provider: '', model: 'x' } } }), /lanes.A.provider/)
   assert.throws(() => normalizeConfig({ lanes: { A: { provider: 'p', model: 'm', concurrency: 0 } } }), /lanes.A.concurrency/)
+  assert.throws(() => normalizeConfig({ session: { minAssistantMessages: 0 } }), /session.minAssistantMessages/)
+  assert.throws(() => normalizeConfig({ session: { minAssistantMessages: 20, maxAssistantMessages: 15 } }), /session.maxAssistantMessages/)
 })
 
 test('config set preserves other keys', () => {

@@ -17,7 +17,12 @@ USAGE
 
 WORKERS
   start --prompt-file <file> [--cwd <dir>] [--lane <id>] [--title <text>] [--model <id>] [--provider <id>]
-        [--soft-items N] [--hard-items N] [--soft-tokens N] [--hard-tokens N] [--json]
+        [--soft-items N] [--hard-items N] [--soft-tokens N] [--hard-tokens N]
+        [--min-assistant-messages N] [--max-assistant-messages N] [--json]
+  continue <worker-id> --prompt-file <file> [--json]
+        give the next task to an open session below its minimum assistant messages (same thread, same slot)
+  steer <worker-id> --prompt-file <file> [--json]
+        alias of continue for an idle open session
   status [<worker-id>] [--json]
   list [--limit N] [--json]
   wait <worker-id> [--timeout <seconds>] [--interval-ms <ms>] [--json]
@@ -25,10 +30,11 @@ WORKERS
   result <worker-id> [--json]
   show <worker-id> [handoff|diff|last-message|prompt|result|meta]
   resume <worker-id>
-  stop <worker-id>
+  stop <worker-id> [--force]
 
 CONFIG
   setup [--non-interactive --mode single|multi --provider <id> --model <id> --lanes '<json>']
+        [--min-assistant-messages N] [--max-assistant-messages N]
   config [show] [--json]
   config get [dotted.key]
   config set <dotted.key> <value>
@@ -44,7 +50,7 @@ ENV
   HANDOFFCTL_CODEX_BIN native Codex executable override
 `
 
-const BOOL_FLAGS = new Set(['json', 'any', 'help', 'version', 'detached', 'full', 'non-interactive'])
+const BOOL_FLAGS = new Set(['json', 'any', 'help', 'version', 'detached', 'full', 'non-interactive', 'force'])
 
 export function parseArgv(argv) {
   const flags = {}
@@ -103,6 +109,8 @@ function overridesFromFlags(flags) {
   if (flags['soft-tokens'] !== undefined) out.softInputTokens = numberFlag(flags, 'soft-tokens')
   if (flags['hard-tokens'] !== undefined) out.hardInputTokens = numberFlag(flags, 'hard-tokens')
   if (flags['max-turn-minutes'] !== undefined) out.maxTurnMinutes = numberFlag(flags, 'max-turn-minutes')
+  if (flags['min-assistant-messages'] !== undefined) out.minAssistantMessages = numberFlag(flags, 'min-assistant-messages')
+  if (flags['max-assistant-messages'] !== undefined) out.maxAssistantMessages = numberFlag(flags, 'max-assistant-messages')
   if (flags.sandbox) out.sandbox = flags.sandbox
   if (flags['no-fallback-handoff']) out.fallbackHandoff = false
   return out
@@ -110,11 +118,14 @@ function overridesFromFlags(flags) {
 
 function printWorkerBrief(w) {
   const m = w.metrics || {}
+  const s = w.session || {}
   const lines = [
     `${w.id}  state=${w.state}  lane=${w.lane || 'default'}  ${w.title || ''}`,
     `  cwd=${w.cwd}`,
     `  model=${w.provider}/${w.model}  metrics: items=${m.historyItems ?? 0} (soft ${m.softItems}/${m.hardItems})  tokens=${m.inputTokens ?? 0} (soft ${m.softInputTokens}/${m.hardInputTokens})  apiCalls≈${m.apiCalls ?? 0}  resumed=${m.resumedCount ?? 0}`,
+    `  session: assistantMessages=${s.assistantMessages ?? m.assistantMessages ?? 0} (min ${s.minAssistantMessages ?? '?'} / max ${s.maxAssistantMessages ?? '?'})  belowMinimum=${Boolean(s.belowMinimum)}  open=${Boolean(s.open)}`,
   ]
+  if (w.state === 'awaiting_continuation') lines.push(`  next: handoffctl continue ${w.id} --prompt-file <next-task.md> --json`)
   if (w.trigger) lines.push(`  trigger=${w.trigger}`)
   if (w.pausedUntil) lines.push(`  pausedUntil=${w.pausedUntil}`)
   if (w.lastError) lines.push(`  lastError=${excerpt(w.lastError, 300)}`)
@@ -168,7 +179,7 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.5.0\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.6.0\n'); return }
 
   if (cmd === 'setup') {
     const wantsNonInteractive = flags['non-interactive'] === true || flags.mode || flags.lanes || flags.provider || flags.model
@@ -189,6 +200,8 @@ export async function main(argv) {
       for (const [flag, key] of [['soft-items', 'softItems'], ['hard-items', 'hardItems'], ['soft-tokens', 'softInputTokens'], ['hard-tokens', 'hardInputTokens']]) {
         if (flags[flag] !== undefined) next.worker[key] = numberFlag(flags, flag)
       }
+      if (flags['min-assistant-messages'] !== undefined) next.session.minAssistantMessages = numberFlag(flags, 'min-assistant-messages')
+      if (flags['max-assistant-messages'] !== undefined) next.session.maxAssistantMessages = numberFlag(flags, 'max-assistant-messages')
       const saved = saveConfig(next, home)
       const { parseCodexProviders, codexConfigPath } = await import('./setup.mjs')
       let knownProviders = []
@@ -202,6 +215,7 @@ export async function main(argv) {
         worker: { provider: saved.worker.provider, model: saved.worker.model },
         lanes: saved.lanes,
         thresholds: { softItems: saved.worker.softItems, hardItems: saved.worker.hardItems, softInputTokens: saved.worker.softInputTokens, hardInputTokens: saved.worker.hardInputTokens },
+        session: { minAssistantMessages: saved.session.minAssistantMessages, maxAssistantMessages: saved.session.maxAssistantMessages },
         warnings,
       }
       if (flags.json) printJson(summary)
@@ -268,6 +282,23 @@ export async function main(argv) {
     return
   }
 
+  if (cmd === 'continue' || cmd === 'steer') {
+    if (!rest[0]) throw new Error(`${cmd} needs <worker-id>`)
+    let prompt
+    if (flags['prompt-file']) prompt = fs.readFileSync(path.resolve(flags['prompt-file']), 'utf8')
+    else if (flags.prompt) prompt = String(flags.prompt)
+    else throw new Error(`${cmd} needs --prompt-file <file> (or --prompt <text>)`)
+    if (!prompt.trim()) throw new Error('prompt must not be empty')
+    await ensureDaemon(home)
+    const worker = await requestDaemon(home, 'continue', { id: rest[0], prompt }, 30000)
+    if (flags.json) printJson(worker)
+    else {
+      process.stdout.write(`${cmd === 'steer' ? 'steered' : 'continued'} session ${worker.id} (state=${worker.state})\n`)
+      process.stdout.write(printWorkerBrief(worker))
+    }
+    return
+  }
+
   if (cmd === 'status') {
     await ensureDaemon(home)
     if (rest[0]) {
@@ -329,7 +360,7 @@ export async function main(argv) {
   if (cmd === 'stop') {
     if (!rest[0]) throw new Error('stop needs <worker-id>')
     await ensureDaemon(home)
-    const w = await requestDaemon(home, 'stop', { id: rest[0] }, 20000)
+    const w = await requestDaemon(home, 'stop', { id: rest[0], force: Boolean(flags.force) }, 20000)
     if (flags.json) printJson(w)
     else process.stdout.write(printWorkerBrief(w))
     return

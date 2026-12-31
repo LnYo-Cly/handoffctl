@@ -36,13 +36,15 @@ test('non-interactive setup parses boolean flag, saves single mode and multi lan
   try {
     const single = runCli([
       'setup', '--non-interactive', '--mode', 'single',
-      '--provider', 'pirten', '--model', 'pirten/gpt-6.3-astra', '--json',
+      '--provider', 'pirten', '--model', 'pirten/gpt-6.3-astra',
+      '--min-assistant-messages', '12', '--max-assistant-messages', '80', '--json',
     ], env)
     assert.equal(single.saved, true)
     assert.equal(single.worker.provider, 'pirten')
     assert.equal(single.worker.model, 'pirten/gpt-6.3-astra')
     assert.deepEqual(single.lanes, {})
     assert.deepEqual(single.warnings, [])
+    assert.deepEqual(single.session, { minAssistantMessages: 12, maxAssistantMessages: 80 })
 
     const lanes = {
       A: { provider: 'pirten', model: 'pirten/gpt-6.3-astra', concurrency: 1 },

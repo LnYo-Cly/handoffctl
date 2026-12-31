@@ -23,6 +23,8 @@ async function withDaemon(t, mutateConfig = () => {}, fn) {
   cfg.worker.appServerCommand = process.execPath
   cfg.worker.appServerArgs = [mockScript]
   cfg.worker.maxTurnMinutes = 2
+  // Legacy tests assert one-turn session closure; the shipped default is 15 assistant messages.
+  cfg.session.minAssistantMessages = 1
   cfg.quotaPause.graceSeconds = 0
   mutateConfig(cfg)
   saveConfig(cfg, home)
@@ -34,7 +36,7 @@ async function withDaemon(t, mutateConfig = () => {}, fn) {
     try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
     try { fs.rmSync(work, { recursive: true, force: true }) } catch {}
   })
-  await fn({ home, work })
+  await fn({ home, work, daemon })
 }
 
 async function waitFor(check, timeoutMs = 8000, interval = 50) {
@@ -235,5 +237,134 @@ test('quota-exhausted lane A stays closed for new A work while B works; A resume
     const doneA2 = await waitState(home, a2.id, ['awaiting_supervisor', 'failed'], 12000)
     assert.equal(doneA2.state, 'awaiting_supervisor')
     assert.equal(doneA2.provider, 'provider-a')
+  })
+})
+
+test('session below minimum assistant messages keeps its slot and continues in the same thread/process', async (t) => {
+  await withDaemon(t, (cfg) => { cfg.concurrency.default = 1 }, async ({ home, work }) => {
+    const workB = tempDir('handoffctl-work-hold-b-')
+    t.after(() => { try { fs.rmSync(workB, { recursive: true, force: true }) } catch {} })
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:NORMAL] first segment', cwd: work,
+      overrides: { minAssistantMessages: 2 },
+    })
+    const first = await waitState(home, a.id, ['awaiting_continuation', 'awaiting_supervisor', 'failed'], 8000)
+    assert.equal(first.state, 'awaiting_continuation')
+    assert.equal(first.session.assistantMessages, 1)
+    assert.equal(first.session.minAssistantMessages, 2)
+    assert.equal(first.session.belowMinimum, true)
+    assert.equal(first.session.open, true)
+    assert.equal(first.result.status, 'completed')
+    assert.equal(first.result.session.belowMinimum, true)
+    assert.match(first.result.summary, /MOCK_DONE/)
+    const originalThread = first.threadId
+    assert.ok(originalThread)
+
+    // A's session is idle between task segments but still counts as one concurrency slot.
+    const b = await requestDaemon(home, 'start', { prompt: '[MOCK:NORMAL] second session', cwd: workB })
+    assert.equal(b.state, 'queued')
+    await sleep(200)
+    assert.equal((await getWorker(home, b.id)).state, 'queued', 'B must not bypass a held session slot')
+
+    const continued = await requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:NORMAL] second segment' })
+    assert.equal(continued.id, a.id)
+    assert.equal(continued.threadId, originalThread)
+    const doneA = await waitState(home, a.id, ['awaiting_supervisor', 'awaiting_continuation', 'failed'], 8000)
+    assert.equal(doneA.state, 'awaiting_supervisor')
+    assert.equal(doneA.threadId, originalThread)
+    assert.equal(doneA.session.assistantMessages, 2)
+    assert.equal(doneA.session.belowMinimum, false)
+    assert.equal(doneA.session.open, false)
+    assert.equal(doneA.metrics.turnsStarted, 2)
+    assert.match(doneA.result.summary, /MOCK_DONE/)
+
+    const doneB = await waitState(home, b.id, ['awaiting_supervisor', 'failed'], 8000)
+    assert.equal(doneB.state, 'awaiting_supervisor')
+    const calls = fs.readFileSync(path.join(work, '.mock-calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const aTurns = calls.filter((c) => c.method === 'turn/start' && c.params.threadId === originalThread)
+    assert.equal(aTurns.length, 2)
+    assert.equal(new Set(aTurns.map((c) => c.pid)).size, 1, 'both segments must use the same live app-server/session')
+    assert.equal(calls.filter((c) => c.method === 'thread/resume' && c.params.threadId === originalThread).length, 0)
+    assert.equal(calls.filter((c) => c.method === 'thread/start' && c.params.cwd === work).length, 1)
+  })
+})
+
+test('session at max assistant messages closes as session_limit and refuses another continuation', async (t) => {
+  await withDaemon(t, () => {}, async ({ home, work }) => {
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:NORMAL] first segment', cwd: work,
+      overrides: { minAssistantMessages: 2, maxAssistantMessages: 2 },
+    })
+    const first = await waitState(home, a.id, ['awaiting_continuation', 'awaiting_supervisor', 'failed'], 8000)
+    assert.equal(first.state, 'awaiting_continuation')
+    await requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:NORMAL] second segment' })
+    const done = await waitState(home, a.id, ['awaiting_supervisor', 'failed', 'awaiting_continuation'], 8000)
+    assert.equal(done.state, 'awaiting_supervisor')
+    assert.equal(done.trigger, 'max_assistant_messages')
+    assert.equal(done.outcomeStatus, 'session_limit')
+    assert.equal(done.session.assistantMessages, 2)
+    assert.equal(done.session.atMaximum, true)
+    await assert.rejects(
+      () => requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:NORMAL] third segment' }),
+      /not waiting for a continuation/,
+    )
+  })
+})
+
+test('below-minimum session survives daemon restart and rehydrates on the same thread', async (t) => {
+  await withDaemon(t, () => {}, async ({ home, work, daemon }) => {
+    const workB = tempDir('handoffctl-work-restart-b-')
+    t.after(() => { try { fs.rmSync(workB, { recursive: true, force: true }) } catch {} })
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:NORMAL] segment before restart', cwd: work,
+      overrides: { minAssistantMessages: 2 },
+    })
+    const first = await waitState(home, a.id, ['awaiting_continuation', 'awaiting_supervisor', 'failed'], 8000)
+    assert.equal(first.state, 'awaiting_continuation')
+    const originalThread = first.threadId
+
+    await daemon.close()
+    const daemon2 = new Daemon({ home, logger: () => {} })
+    await daemon2.start()
+    try {
+      const recovered = await getWorker(home, a.id)
+      assert.equal(recovered.state, 'awaiting_continuation')
+      assert.equal(recovered.session.open, true)
+      const b = await requestDaemon(home, 'start', { prompt: '[MOCK:NORMAL] queued behind recovered session', cwd: workB })
+      assert.equal(b.state, 'queued')
+
+      await requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:NORMAL] segment after restart' })
+      const doneA = await waitState(home, a.id, ['awaiting_supervisor', 'awaiting_continuation', 'failed'], 10000)
+      assert.equal(doneA.state, 'awaiting_supervisor')
+      assert.equal(doneA.threadId, originalThread)
+      assert.equal(doneA.session.assistantMessages, 2)
+      assert.equal(doneA.metrics.resumedCount, 1)
+      const doneB = await waitState(home, b.id, ['awaiting_supervisor', 'failed'], 8000)
+      assert.equal(doneB.state, 'awaiting_supervisor')
+      const calls = fs.readFileSync(path.join(work, '.mock-calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(calls.filter((c) => c.method === 'thread/resume' && c.params.threadId === originalThread).length, 1)
+      assert.equal(calls.filter((c) => c.method === 'thread/start' && c.params.cwd === work).length, 1)
+    } finally {
+      await daemon2.close()
+    }
+  })
+})
+
+test('below-minimum session refuses stop without force, then stops with explicit force', async (t) => {
+  await withDaemon(t, () => {}, async ({ home, work }) => {
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:NORMAL] short segment', cwd: work,
+      overrides: { minAssistantMessages: 2 },
+    })
+    const first = await waitState(home, a.id, ['awaiting_continuation', 'awaiting_supervisor', 'failed'], 8000)
+    assert.equal(first.state, 'awaiting_continuation')
+    await assert.rejects(
+      () => requestDaemon(home, 'stop', { id: a.id }),
+      /below minimum and cannot be closed/,
+    )
+    assert.equal((await getWorker(home, a.id)).state, 'awaiting_continuation')
+    const stopped = await requestDaemon(home, 'stop', { id: a.id, force: true }, 10000)
+    assert.equal(stopped.state, 'stopped')
+    assert.equal(stopped.session.open, false)
   })
 })

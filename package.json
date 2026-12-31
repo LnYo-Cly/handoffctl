@@ -1,6 +1,6 @@
 {
   "name": "handoffctl",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Supervisor-driven, CLI-controlled handoff runner for bounded Codex/Pirten worker sessions.",
   "type": "module",
   "repository": {

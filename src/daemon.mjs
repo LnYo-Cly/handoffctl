@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import {
-  loadConfig, normalizeConfig, getHome, deepMerge,
+  loadConfig, normalizeConfig, getHome, deepMerge, DEFAULT_CONFIG,
 } from './config.mjs'
 import { WorkerStore, publicWorker } from './store.mjs'
 import { WorkerRunner } from './worker-runner.mjs'
@@ -11,7 +11,11 @@ import { atomicWriteJson, excerpt, newWorkerId, nowIso, redactSecrets } from './
 
 const ACTIVE_STATES = new Set(['starting', 'running', 'handoff_requested'])
 const PAUSED_STATES = new Set(['paused_quota', 'paused_rate_limit'])
-const WAIT_STATES = new Set(['awaiting_supervisor', 'failed', 'stopped', 'paused_quota', 'paused_rate_limit'])
+const HOLD_STATES = new Set(['awaiting_continuation'])
+// A session that has not reached its minimum assistant-message count still occupies a concurrency slot.
+const OCCUPYING_STATES = new Set([...ACTIVE_STATES, ...HOLD_STATES])
+const SESSION_OPEN_STATES = new Set(['queued', 'starting', 'running', 'handoff_requested', 'awaiting_continuation', 'paused_quota', 'paused_rate_limit'])
+const WAIT_STATES = new Set(['awaiting_continuation', 'awaiting_supervisor', 'failed', 'stopped', 'paused_quota', 'paused_rate_limit'])
 
 export function isWaitState(state) {
   return WAIT_STATES.has(state)
@@ -65,7 +69,7 @@ export class Daemon {
   recover() {
     for (const meta of this.store.loadAll()) {
       const worker = { ...meta }
-      worker.metrics = { historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, turnsStarted: 0, resumedCount: 0, ...(meta.metrics || {}) }
+      worker.metrics = { historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0, turnsStarted: 0, resumedCount: 0, ...(meta.metrics || {}) }
       worker.pendingResume = Boolean(meta.pendingResume)
       this.workers.set(worker.id, worker)
       if (ACTIVE_STATES.has(worker.state)) {
@@ -116,7 +120,7 @@ export class Daemon {
   }
 
   canStart(worker, cfg) {
-    const active = [...this.workers.values()].filter((w) => ACTIVE_STATES.has(w.state))
+    const active = [...this.workers.values()].filter((w) => OCCUPYING_STATES.has(w.state))
     const laneId = laneOf(worker)
     const now = Date.now()
     // A lane whose account/key is quota-exhausted must stay closed for NEW work until reset
@@ -154,11 +158,11 @@ export class Daemon {
     }
   }
 
-  async launch(worker) {
+  async launch(worker, options = {}) {
     if (this.runners.has(worker.id)) return
     try {
       const cfg = normalizeConfig(worker.settings || this.reloadConfig())
-      const runner = new WorkerRunner({ worker, cfg, store: this.store, log: (line) => this.log(`[${worker.id}] ${line}`) })
+      const runner = new WorkerRunner({ worker, cfg, store: this.store, log: (line) => this.log(`[${worker.id}] ${line}`), initialContinuation: options.initialContinuation ?? null })
       this.runners.set(worker.id, runner)
       const outcome = await runner.run()
       this.applyOutcome(worker, outcome, cfg)
@@ -186,6 +190,14 @@ export class Daemon {
       this.store.save(worker)
       this.log(`worker ${worker.id} paused (${outcome.state}) until ${worker.pausedUntil}`)
       if (cfg.quotaPause.enabled && cfg.quotaPause.autoResume) this.armPauseTimer(worker)
+    } else if (outcome.state === 'awaiting_continuation') {
+      worker.trigger = outcome.trigger || worker.trigger || null
+      worker.outcomeStatus = outcome.outcomeStatus || worker.outcomeStatus || null
+      worker.pendingResume = false
+      worker.pausedUntil = null
+      worker.pauseInfo = null
+      this.store.save(worker)
+      this.log(`worker ${worker.id} awaiting next task (assistantMessages=${worker.metrics?.assistantMessages || 0}/${cfg.session.minAssistantMessages} min); session holds its concurrency slot`)
     } else if (outcome.state === 'awaiting_supervisor') {
       worker.trigger = outcome.trigger || null
       worker.outcomeStatus = outcome.outcomeStatus || null
@@ -210,7 +222,20 @@ export class Daemon {
   }
 
   summary(worker) {
-    return publicWorker(worker)
+    const out = publicWorker(worker)
+    const sessionCfg = worker.settings?.session || DEFAULT_CONFIG.session
+    const assistantMessages = Number(worker.metrics?.assistantMessages || 0)
+    const minAssistantMessages = Number(sessionCfg.minAssistantMessages ?? 15)
+    const maxAssistantMessages = Number(sessionCfg.maxAssistantMessages ?? 100)
+    out.session = {
+      assistantMessages,
+      minAssistantMessages,
+      maxAssistantMessages,
+      belowMinimum: assistantMessages < minAssistantMessages,
+      atMaximum: assistantMessages >= maxAssistantMessages,
+      open: SESSION_OPEN_STATES.has(worker.state),
+    }
+    return out
   }
 
   getWorker(id) {
@@ -238,6 +263,7 @@ export class Daemon {
     }
     const allowed = ['provider', 'model', 'softItems', 'hardItems', 'softInputTokens', 'hardInputTokens', 'maxTurnMinutes', 'sandbox', 'fallbackHandoff']
     for (const k of allowed) if (overrides[k] !== undefined) cfgObj.worker[k] = overrides[k]
+    for (const k of ['minAssistantMessages', 'maxAssistantMessages']) if (overrides[k] !== undefined) cfgObj.session[k] = overrides[k]
     if (laneDef) {
       cfgObj.worker.provider = laneDef.provider
       cfgObj.worker.model = laneDef.model
@@ -254,8 +280,9 @@ export class Daemon {
       threadId: null, pendingResume: false, pausedUntil: null, pauseInfo: null,
       trigger: null, outcomeStatus: null, lastError: null,
       stopRequested: false,
+      segmentCount: 1,
       metrics: {
-        historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0,
+        historyItems: 0, inputTokens: 0, outputTokens: 0, apiCalls: 0, assistantMessages: 0,
         turnsStarted: 0, resumedCount: 0, modelContextWindow: null,
         softItems: cfg.worker.softItems, hardItems: cfg.worker.hardItems,
         softInputTokens: cfg.worker.softInputTokens, hardInputTokens: cfg.worker.hardInputTokens,
@@ -264,6 +291,7 @@ export class Daemon {
       result: null,
     }
     this.store.savePrompt(id, prompt)
+    this.store.saveSegmentPrompt(id, 1, prompt)
     this.store.artifactsDir(id)
     this.workers.set(id, worker)
     this.store.save(worker)
@@ -286,11 +314,20 @@ export class Daemon {
     return states
   }
 
-  async stopWorker(id) {
+  async stopWorker(id, params = {}) {
     const worker = this.getWorker(id)
+    const cfg = normalizeConfig(worker.settings || this.reloadConfig())
+    const count = Number(worker.metrics?.assistantMessages || 0)
+    const min = cfg.session.minAssistantMessages
+    const protectedStates = new Set([...OCCUPYING_STATES, ...PAUSED_STATES])
+    if (!params.force && protectedStates.has(worker.state) && count < min) {
+      const err = new Error(`session ${id} has only ${count}/${min} assistant messages; below minimum and cannot be closed. Send the next task with: handoffctl continue ${id} --prompt-file <file>`)
+      err.code = 'session_minimum_not_met'
+      throw err
+    }
     const timer = this.timers.get(id)
     if (timer) { clearTimeout(timer); this.timers.delete(id) }
-    if (['queued', 'paused_quota', 'paused_rate_limit', 'starting'].includes(worker.state) && !this.runners.has(id)) {
+    if (['queued', 'paused_quota', 'paused_rate_limit', 'starting', 'awaiting_continuation'].includes(worker.state) && !this.runners.has(id)) {
       worker.state = 'stopped'
       worker.pendingResume = false
       worker.updatedAt = nowIso()
@@ -305,6 +342,45 @@ export class Daemon {
       while (this.runners.has(id) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100))
     }
     return this.summary(this.getWorker(id))
+  }
+
+  async continueWorker(id, params = {}) {
+    const worker = this.getWorker(id)
+    const prompt = String(params.prompt ?? '')
+    if (!prompt.trim()) throw new Error('prompt must not be empty')
+    if (worker.state !== 'awaiting_continuation') {
+      throw new Error(`worker ${id} is not waiting for a continuation (state=${worker.state})`)
+    }
+    const cfg = normalizeConfig(worker.settings || this.reloadConfig())
+    const count = Number(worker.metrics.assistantMessages || 0)
+    if (count >= cfg.session.maxAssistantMessages) {
+      throw new Error(`session ${id} reached max assistant messages (${count}/${cfg.session.maxAssistantMessages}); start a new session instead`)
+    }
+    const nextSegment = Number(worker.segmentCount || 1) + 1
+    worker.segmentCount = nextSegment
+    worker.updatedAt = nowIso()
+    worker.pendingResume = false
+    worker.lastError = null
+    this.store.saveSegmentPrompt(id, nextSegment, prompt)
+    this.store.savePrompt(id, prompt)
+    const runner = this.runners.get(id)
+    if (runner && runner.hasContinuationWaiter()) {
+      worker.state = 'starting'
+      this.store.save(worker)
+      runner.submitContinuation(prompt)
+      this.log(`continuing session ${id} on thread ${worker.threadId || '-'} (segment ${nextSegment}, assistantMessages=${count}/${cfg.session.minAssistantMessages} min)`)
+      return this.summary(worker)
+    }
+    if (runner) {
+      const deadline = Date.now() + 2000
+      while (this.runners.get(id) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+      if (this.runners.get(id)) throw new Error(`session ${id} runner is busy and not accepting a continuation`)
+    }
+    worker.state = 'starting'
+    this.store.save(worker)
+    this.log(`rehydrating session ${id} on thread ${worker.threadId || '-'} for segment ${nextSegment}`)
+    void this.launch(worker, { initialContinuation: prompt })
+    return this.summary(worker)
   }
 
   async resumeWorker(id) {
@@ -339,7 +415,9 @@ export class Daemon {
         return { ...this.summary(w), result: w.result || this.store.loadResult(w.id) }
       }
       case 'stop':
-        return this.stopWorker(String(params.id || ''))
+        return this.stopWorker(String(params.id || ''), params)
+      case 'continue':
+        return this.continueWorker(String(params.id || ''), params)
       case 'resume':
         return this.resumeWorker(String(params.id || ''))
       case 'shutdown':
@@ -401,7 +479,14 @@ export class Daemon {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     for (const runner of this.runners.values()) {
-      try { runner.requestStop(); runner.forceKill() } catch {}
+      try {
+        if (runner.hasContinuationWaiter()) runner.detach()
+        else { runner.requestStop(); runner.forceKill() }
+      } catch {}
+    }
+    const deadline = Date.now() + 2000
+    while (this.runners.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
     await new Promise((resolve) => {
       if (!this.server) return resolve()

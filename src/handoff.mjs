@@ -171,6 +171,13 @@ export function collectArtifacts({ worker, cfg, store, trigger, outcomeStatus, e
       lastMessage: lastMessage ? path.join(dir, 'last-message.txt') : null,
       workerLog: path.join(dir, 'worker.log'),
     },
+    session: {
+      assistantMessages: Number(worker.metrics?.assistantMessages || 0),
+      minAssistantMessages: cfg.session.minAssistantMessages,
+      maxAssistantMessages: cfg.session.maxAssistantMessages,
+      belowMinimum: Number(worker.metrics?.assistantMessages || 0) < cfg.session.minAssistantMessages,
+      atMaximum: Number(worker.metrics?.assistantMessages || 0) >= cfg.session.maxAssistantMessages,
+    },
     finishedAt: new Date().toISOString(),
   }
   store.saveResult(worker.id, result)

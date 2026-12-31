@@ -137,7 +137,7 @@ function startScenario(state, cwd, scenario) {
 
 function handleRequest(msg) {
   const { id, method, params = {} } = msg
-  record({ method, params: { threadId: params.threadId, expectedTurnId: params.expectedTurnId, turnId: params.turnId, model: params.model, modelProvider: params.modelProvider, cwd: params.cwd } })
+  record({ pid: process.pid, method, params: { threadId: params.threadId, expectedTurnId: params.expectedTurnId, turnId: params.turnId, model: params.model, modelProvider: params.modelProvider, cwd: params.cwd } })
   if (method === 'initialize') {
     reply(id, { userAgent: 'mock-app-server' })
     return

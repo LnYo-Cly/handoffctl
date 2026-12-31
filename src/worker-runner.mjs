@@ -45,7 +45,7 @@ export class WorkerRunner {
    * @param {import('./store.mjs').WorkerStore} opts.store
    * @param {(line: string) => void} opts.log
    */
-  constructor({ worker, cfg, store, log }) {
+  constructor({ worker, cfg, store, log, initialContinuation = null }) {
     this.worker = worker
     this.cfg = cfg
     this.store = store
@@ -60,12 +60,15 @@ export class WorkerRunner {
     this.startedAtMs = 0
     this.softNotified = false
     this.hardInterrupted = false
+    this.maxReached = false
     this.stopRequested = false
     this.timedOut = false
     this.turnFinished = false
     this.persistTimer = null
     this.turnResolve = null
     this.finishedTurn = null
+    this.initialContinuation = typeof initialContinuation === 'string' ? initialContinuation : null
+    this.continuationResolve = null
     this.turnTimer = null
     this.forceFinishTimer = null
     this.forceKillTimer = null
@@ -90,7 +93,8 @@ export class WorkerRunner {
     try {
       const prompt = this.store.loadPrompt(this.worker.id)
       await this.spawnAndInitialize()
-      const isResume = Boolean(this.worker.threadId && this.worker.pendingResume)
+      const hasInitialContinuation = typeof this.initialContinuation === 'string'
+      const isResume = Boolean(this.worker.threadId && (this.worker.pendingResume || hasInitialContinuation))
       if (isResume) {
         const resumed = await this.client.request('thread/resume', this.threadParams({ threadId: this.worker.threadId }), 60000)
         this.threadId = resumed?.thread?.id || this.worker.threadId
@@ -110,9 +114,29 @@ export class WorkerRunner {
       }
       this.progressPatch({ state: 'running', startedAt: this.worker.startedAt || nowIso() })
       this.interval = setInterval(() => { void this.maybeThreshold() }, 1500)
-      const input = isResume ? buildResumePrompt() : prompt
-      const turn = await this.runTurn(input)
-      return await this.finishTurnOutcome(turn)
+      let input
+      if (hasInitialContinuation) input = this.initialContinuation
+      else if (isResume) input = buildResumePrompt()
+      else input = prompt
+      let turn = await this.runTurn(input)
+      let outcome = await this.finishTurnOutcome(turn)
+      while (outcome.state === 'awaiting_continuation') {
+        const min = this.cfg.session.minAssistantMessages
+        this.log(`session is below minimum assistant messages (${this.worker.metrics.assistantMessages || 0}/${min}); holding concurrency slot and waiting for the next task`)
+        this.progressPatch({ state: 'awaiting_continuation', pendingResume: false, pausedUntil: null, pauseInfo: null })
+        const next = await this.waitForContinuation()
+        if (this.stopRequested) return { state: 'stopped' }
+        if (next === null) {
+          return {
+            state: 'awaiting_continuation', detached: true,
+            trigger: outcome.trigger || null, outcomeStatus: outcome.outcomeStatus || null,
+          }
+        }
+        this.log('received next task for this session; continuing the same thread')
+        turn = await this.runTurn(next)
+        outcome = await this.finishTurnOutcome(turn)
+      }
+      return outcome
     } catch (err) {
       if (this.stopRequested) return { state: 'stopped' }
       const message = redactSecrets(err && err.message ? err.message : String(err))
@@ -187,7 +211,7 @@ export class WorkerRunner {
     })
     this.appendLog(`app-server spawned pid=${child.pid}`)
     await this.client.request('initialize', {
-      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.5.0' },
+      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.6.0' },
       capabilities: { experimentalApi: true },
     }, 30000)
     this.client.notify('initialized')
@@ -211,6 +235,11 @@ export class WorkerRunner {
 
   onChildExit(code, signal) {
     this.appendLog(`app-server exit code=${code} signal=${signal}`)
+    if (this.continuationResolve) {
+      const resolve = this.continuationResolve
+      this.continuationResolve = null
+      resolve(null)
+    }
     if (this.turnResolve && !this.turnFinished) {
       this.resolveTurn({ id: this.activeTurnId || 'unknown', status: this.stopRequested ? 'interrupted' : 'failed', error: { message: `app-server exited (code=${code}, signal=${signal})`, codexErrorInfo: 'other' } })
     }
@@ -241,7 +270,10 @@ export class WorkerRunner {
       if (this.counted.has(item.type)) {
         this.worker.metrics.historyItems = Number(this.worker.metrics.historyItems || 0) + 1
       }
-      if (item.type === 'agentMessage' && typeof item.text === 'string') this.lastAgentMessage = item.text
+      if (item.type === 'agentMessage') {
+        this.worker.metrics.assistantMessages = Number(this.worker.metrics.assistantMessages || 0) + 1
+        if (typeof item.text === 'string') this.lastAgentMessage = item.text
+      }
       this.persist()
       void this.maybeThreshold()
     } else if (method === 'turn/started') {
@@ -271,6 +303,12 @@ export class WorkerRunner {
     this.finishedTurn = null
     this.activeTurnId = null
     this.lastAgentMessage = ''
+    this.softNotified = false
+    this.hardInterrupted = false
+    this.maxReached = false
+    this.timedOut = false
+    this.softTrigger = null
+    this.progressPatch({ state: 'running', lastError: null })
     this.turnPromise = new Promise((resolve) => { this.turnResolve = resolve })
     this.startedAtMs = Date.now()
     this.worker.metrics.turnsStarted = Number(this.worker.metrics.turnsStarted || 0) + 1
@@ -294,6 +332,22 @@ export class WorkerRunner {
     const turn = await this.turnPromise
     clearTimeout(this.turnTimer)
     return turn
+  }
+
+  waitForContinuation() {
+    if (this.stopRequested) return Promise.resolve(null)
+    return new Promise((resolve) => { this.continuationResolve = resolve })
+  }
+
+  hasContinuationWaiter() {
+    return this.continuationResolve !== null
+  }
+
+  submitContinuation(prompt) {
+    if (!this.continuationResolve) throw new Error('session is not waiting for a continuation')
+    const resolve = this.continuationResolve
+    this.continuationResolve = null
+    resolve(String(prompt))
   }
 
   async onTurnTimeout() {
@@ -324,6 +378,16 @@ export class WorkerRunner {
   async maybeThreshold() {
     if (!this.client || !this.threadId || this.turnFinished || this.turnResolve === null || this.stopRequested) return
     const r = this.metricsReached()
+    const assistantMessages = Number(this.worker.metrics.assistantMessages || 0)
+    const maxMessages = this.cfg.session.maxAssistantMessages
+    if (assistantMessages >= maxMessages) {
+      if (!this.maxReached) {
+        this.maxReached = true
+        this.log(`session max assistant messages reached (${assistantMessages}/${maxMessages}); interrupting turn`)
+        try { await this.client.request('turn/interrupt', { threadId: this.threadId, turnId: this.activeTurnId }, 10000) } catch (err) { this.log(`max-turn interrupt failed: ${err.message}`) }
+      }
+      return
+    }
     if (r.hard) {
       if (!this.hardInterrupted) {
         this.hardInterrupted = true
@@ -353,6 +417,12 @@ export class WorkerRunner {
   requestStop() {
     if (this.stopRequested) return
     this.stopRequested = true
+    if (this.continuationResolve) {
+      const resolve = this.continuationResolve
+      this.continuationResolve = null
+      resolve(null)
+      return
+    }
     if (this.activeTurnId && this.client) {
       this.client.request('turn/interrupt', { threadId: this.threadId, turnId: this.activeTurnId }, 10000).catch(() => {})
       this.forceKillTimer = setTimeout(() => killChildTree(this.child), 5000)
@@ -370,9 +440,21 @@ export class WorkerRunner {
     killChildTree(this.child)
   }
 
+  /** Transport shutdown for daemon restart: keep an idle below-minimum session continuable. */
+  detach() {
+    clearInterval(this.interval)
+    clearTimeout(this.turnTimer)
+    clearTimeout(this.forceFinishTimer)
+    clearTimeout(this.forceKillTimer)
+    try { this.client?.close() } catch {}
+    killChildTree(this.child)
+  }
+
   async finishTurnOutcome(turn) {
     if (this.stopRequested) return { state: 'stopped' }
-    const status = turn?.status || 'failed'
+    const rawStatus = turn?.status || 'failed'
+    // A max-message interrupt can surface as failed on some app-server versions; it is still a closed session, not a work failure.
+    const status = this.maxReached && rawStatus === 'failed' ? 'interrupted' : rawStatus
     if (status === 'failed') {
       const cls = classifyFailure(turn, { quotaPause: this.cfg.quotaPause }, Date.now())
       this.worker.lastError = cls.message
@@ -399,10 +481,14 @@ export class WorkerRunner {
       return { state: 'failed', error: cls.message, failureKind: cls.kind }
     }
 
+    const assistantMessages = Number(this.worker.metrics.assistantMessages || 0)
+    const minAssistantMessages = this.cfg.session.minAssistantMessages
+    const maxAssistantMessages = this.cfg.session.maxAssistantMessages
     const r = this.metricsReached()
     let trigger
     let outcomeStatus
-    if (this.timedOut) { trigger = 'timeout'; outcomeStatus = 'handoff_ready' }
+    if (this.maxReached || assistantMessages >= maxAssistantMessages) { trigger = 'max_assistant_messages'; outcomeStatus = 'session_limit' }
+    else if (this.timedOut) { trigger = 'timeout'; outcomeStatus = 'handoff_ready' }
     else if (this.hardInterrupted) { trigger = 'hard_interrupt'; outcomeStatus = 'handoff_ready' }
     else if (this.softNotified || r.soft) {
       trigger = this.softTrigger || (Number(this.worker.metrics.inputTokens || 0) >= this.cfg.worker.softInputTokens ? 'token_threshold' : 'item_threshold')
@@ -418,6 +504,11 @@ export class WorkerRunner {
       outcomeStatus, errorMessage: null, lastMessage: this.lastAgentMessage,
     })
     this.worker.result = result
+    this.worker.trigger = trigger
+    this.worker.outcomeStatus = outcomeStatus
+    if (assistantMessages < minAssistantMessages) {
+      return { state: 'awaiting_continuation', trigger, outcomeStatus, assistantMessages, minAssistantMessages, maxAssistantMessages }
+    }
     return { state: 'awaiting_supervisor', trigger, outcomeStatus }
   }
 
