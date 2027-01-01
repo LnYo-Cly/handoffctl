@@ -5,10 +5,13 @@ import { atomicWrite, atomicWriteJson, ensureDir, readJson } from './util.mjs'
 
 export const DEFAULT_CONFIG = Object.freeze({
   // One worker id is one persistent conversation/session and one concurrency unit.
-  // A normal task turn may not close the session before it has produced enough assistant messages.
+  // A session qualifies only with both enough assistant completions and user turns.
+  // 80 assistant messages is the normal rotation point; 95 cumulative calls is the hard cap.
   session: {
     minAssistantMessages: 15,
-    maxAssistantMessages: 100,
+    maxAssistantMessages: 80,
+    minUserTurns: 2,
+    maxAssistantCalls: 95,
   },
   worker: {
     provider: 'pirten',
@@ -115,10 +118,14 @@ export function normalizeConfig(input = {}) {
 
   const s = cfg.session
   if (!isPlainObject(s)) throw new Error('session must be an object')
-  requirePositiveInt(s.minAssistantMessages, 'session.minAssistantMessages')
-  requirePositiveInt(s.maxAssistantMessages, 'session.maxAssistantMessages')
+  for (const k of ['minAssistantMessages', 'maxAssistantMessages', 'minUserTurns', 'maxAssistantCalls']) {
+    requirePositiveInt(s[k], `session.${k}`)
+  }
   if (s.maxAssistantMessages < s.minAssistantMessages) {
     throw new Error('session.maxAssistantMessages must be greater than or equal to session.minAssistantMessages')
+  }
+  if (s.maxAssistantCalls < s.maxAssistantMessages) {
+    throw new Error('session.maxAssistantCalls must be greater than or equal to session.maxAssistantMessages')
   }
 
   const c = cfg.concurrency

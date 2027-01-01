@@ -283,6 +283,7 @@ export async function runSetup({
     for (const [name, lane] of Object.entries(next.lanes)) say(`  lane ${name}: provider=${lane.provider}  model=${lane.model}  concurrency=${lane.concurrency}`)
   }
   say(`  阈值: items ${next.worker.softItems}/${next.worker.hardItems}, tokens ${next.worker.softInputTokens}/${next.worker.hardInputTokens}`)
+  say(`  会话口径: assistant ${next.session.minAssistantMessages}/${next.session.maxAssistantMessages}, userTurns min ${next.session.minUserTurns}, calls max ${next.session.maxAssistantCalls}`)
   if (newProviders.length > 0) say(`  将新增 Codex provider（写入 ${codexToml}，UTF-8，备份原文件）：${newProviders.map((p) => p.id).join(', ')}`)
   if (secretsChanged) say(`  API Key 将保存到本机 ${secretsPath(home)}（仅当前用户，不写入仓库/config.json）`)
   const confirm = (await ask(`保存到 ${configPath(home)} ? (Y/n)`, 'Y')).trim().toLowerCase()

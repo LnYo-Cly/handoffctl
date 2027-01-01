@@ -18,9 +18,9 @@ USAGE
 WORKERS
   start --prompt-file <file> [--cwd <dir>] [--lane <id>] [--title <text>] [--model <id>] [--provider <id>]
         [--soft-items N] [--hard-items N] [--soft-tokens N] [--hard-tokens N]
-        [--min-assistant-messages N] [--max-assistant-messages N] [--json]
+        [--min-assistant-messages N] [--max-assistant-messages N] [--min-user-turns N] [--max-assistant-calls N] [--json]
   continue <worker-id> --prompt-file <file> [--json]
-        give the next task to an open session below its minimum assistant messages (same thread, same slot)
+        give the next task to an open session below qualification minimum (same thread, same slot)
   steer <worker-id> --prompt-file <file> [--json]
         alias of continue for an idle open session
   status [<worker-id>] [--json]
@@ -34,7 +34,7 @@ WORKERS
 
 CONFIG
   setup [--non-interactive --mode single|multi --provider <id> --model <id> --lanes '<json>']
-        [--min-assistant-messages N] [--max-assistant-messages N]
+        [--min-assistant-messages N] [--max-assistant-messages N] [--min-user-turns N] [--max-assistant-calls N]
   config [show] [--json]
   config get [dotted.key]
   config set <dotted.key> <value>
@@ -111,6 +111,8 @@ function overridesFromFlags(flags) {
   if (flags['max-turn-minutes'] !== undefined) out.maxTurnMinutes = numberFlag(flags, 'max-turn-minutes')
   if (flags['min-assistant-messages'] !== undefined) out.minAssistantMessages = numberFlag(flags, 'min-assistant-messages')
   if (flags['max-assistant-messages'] !== undefined) out.maxAssistantMessages = numberFlag(flags, 'max-assistant-messages')
+  if (flags['min-user-turns'] !== undefined) out.minUserTurns = numberFlag(flags, 'min-user-turns')
+  if (flags['max-assistant-calls'] !== undefined) out.maxAssistantCalls = numberFlag(flags, 'max-assistant-calls')
   if (flags.sandbox) out.sandbox = flags.sandbox
   if (flags['no-fallback-handoff']) out.fallbackHandoff = false
   return out
@@ -123,9 +125,10 @@ function printWorkerBrief(w) {
     `${w.id}  state=${w.state}  lane=${w.lane || 'default'}  ${w.title || ''}`,
     `  cwd=${w.cwd}`,
     `  model=${w.provider}/${w.model}  metrics: items=${m.historyItems ?? 0} (soft ${m.softItems}/${m.hardItems})  tokens=${m.inputTokens ?? 0} (soft ${m.softInputTokens}/${m.hardInputTokens})  apiCalls≈${m.apiCalls ?? 0}  resumed=${m.resumedCount ?? 0}`,
-    `  session: assistantMessages=${s.assistantMessages ?? m.assistantMessages ?? 0} (min ${s.minAssistantMessages ?? '?'} / max ${s.maxAssistantMessages ?? '?'})  agentMessages=${s.agentMessages ?? m.agentMessages ?? 0}  belowMinimum=${Boolean(s.belowMinimum)}  open=${Boolean(s.open)}`,
+    `  session: assistantMessages=${s.assistantMessages ?? m.assistantMessages ?? 0} (min ${s.minAssistantMessages ?? '?'} / max ${s.maxAssistantMessages ?? '?'})  agentMessages=${s.agentMessages ?? m.agentMessages ?? 0}  userTurns=${s.userTurns ?? 0} (min ${s.minUserTurns ?? '?'})  calls=${s.calls ?? m.apiCalls ?? 0} (max ${s.maxAssistantCalls ?? '?'})  qualified=${Boolean(s.qualified)}  atMaximum=${Boolean(s.atMaximum)}  open=${Boolean(s.open)}`,
   ]
   if (w.state === 'awaiting_continuation') lines.push(`  next: handoffctl continue ${w.id} --prompt-file <next-task.md> --json`)
+  if (w.state === 'awaiting_supervisor' && s.atMaximum) lines.push('  next: session rotation limit reached; start a new session on the same lane and continue from HANDOFF')
   if (w.trigger) lines.push(`  trigger=${w.trigger}`)
   if (w.pausedUntil) lines.push(`  pausedUntil=${w.pausedUntil}`)
   if (w.lastError) lines.push(`  lastError=${excerpt(w.lastError, 300)}`)
@@ -179,7 +182,7 @@ export async function main(argv) {
   const cmd = positional[0]
   const rest = positional.slice(1)
   if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(HELP); return }
-  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.6.1\n'); return }
+  if (cmd === 'version' || flags.version) { process.stdout.write('handoffctl 0.7.0\n'); return }
 
   if (cmd === 'setup') {
     const wantsNonInteractive = flags['non-interactive'] === true || flags.mode || flags.lanes || flags.provider || flags.model
@@ -202,6 +205,8 @@ export async function main(argv) {
       }
       if (flags['min-assistant-messages'] !== undefined) next.session.minAssistantMessages = numberFlag(flags, 'min-assistant-messages')
       if (flags['max-assistant-messages'] !== undefined) next.session.maxAssistantMessages = numberFlag(flags, 'max-assistant-messages')
+      if (flags['min-user-turns'] !== undefined) next.session.minUserTurns = numberFlag(flags, 'min-user-turns')
+      if (flags['max-assistant-calls'] !== undefined) next.session.maxAssistantCalls = numberFlag(flags, 'max-assistant-calls')
       const saved = saveConfig(next, home)
       const { parseCodexProviders, codexConfigPath } = await import('./setup.mjs')
       let knownProviders = []
@@ -215,7 +220,12 @@ export async function main(argv) {
         worker: { provider: saved.worker.provider, model: saved.worker.model },
         lanes: saved.lanes,
         thresholds: { softItems: saved.worker.softItems, hardItems: saved.worker.hardItems, softInputTokens: saved.worker.softInputTokens, hardInputTokens: saved.worker.hardInputTokens },
-        session: { minAssistantMessages: saved.session.minAssistantMessages, maxAssistantMessages: saved.session.maxAssistantMessages },
+        session: {
+          minAssistantMessages: saved.session.minAssistantMessages,
+          maxAssistantMessages: saved.session.maxAssistantMessages,
+          minUserTurns: saved.session.minUserTurns,
+          maxAssistantCalls: saved.session.maxAssistantCalls,
+        },
         warnings,
       }
       if (flags.json) printJson(summary)

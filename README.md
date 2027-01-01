@@ -7,7 +7,7 @@
 ## 设计目标
 
 - **主控只关心结果**：每段工人只执行一段任务，不自动写下一段、不自行决定下一步。会话达到最低助手消息数后才停在 `awaiting_supervisor`；未达到时不能关闭，必须由主控用 `continue` 在同一会话续派任务。
-- **会话 = 并发单位**：一个 worker id 就是一个持续会话。默认**助手消息最少 15 轮、最多 100 轮**；低于 15 轮时保留原 app-server 进程与 thread、继续占用并发槽，新的 `start` 只能排队，直到原会话补足轮数关闭或达到上限。
+- **会话 = 并发单位**：一个 worker id 就是一个持续会话。官网合格口径默认固化为 **助手 completion 15~80 轮、用户 ≥2 轮、单会话累计上限 95 次调用**；助手未到 15 轮或用户未到 2 轮时，保留原 app-server 进程与 thread、继续占用并发槽，新的 `start` 只能排队。达到 80 轮或 95 次调用时，**等当前在途 turn 完整结束**再关闭为 `session_limit` 并提示新开会话，不截断在途回复，已合格记录保留。
 - **两级阈值**：默认历史项 **82/93**、最近输入上下文 **200,000/232,000 tokens**；软阈值发 `turn/steer` 让工人收口并写 `HANDOFF.md`，硬阈值 `turn/interrupt` 强制止损，远低于 100 项 / 250K 硬上限。
 - **配额耗尽“暂停”而非失败**：识别 429 / quota / 额度不足等错误，保留 `threadId` 并封锁该 lane，等到 `reset` 时间（或配置的每日复位时间之后）在**同一会话**恢复，不产生半截失败会话。
 - **多 key / 多账号隔离（lanes）**：每个工人永久绑定一条 lane（对应一个 Codex model provider / key），A lane 配额暂停时新 A 任务排队等待并只恢复自己的原 thread；B lane 不会接管，且可独立工作。
@@ -103,7 +103,9 @@ handoffctl config set worker.hardItems 93
 handoffctl config set worker.softInputTokens 200000
 handoffctl config set worker.hardInputTokens 232000
 handoffctl config set session.minAssistantMessages 15
-handoffctl config set session.maxAssistantMessages 100
+handoffctl config set session.maxAssistantMessages 80
+handoffctl config set session.minUserTurns 2
+handoffctl config set session.maxAssistantCalls 95
 handoffctl config set concurrency.default 1
 handoffctl config set quotaPause.timezone "Asia/Shanghai"
 handoffctl config set quotaPause.defaultDailyResetTime "00:00"
@@ -132,8 +134,8 @@ handoffctl wait w-20261230-123456-ab12cd --timeout 30 --json
 
 - `waitTimedOut: true`：仍在 `queued / starting / running / handoff_requested`，继续 `wait` 或先做别的事。
 - `waitTimedOut: false` 且 `worker.state`：
-  - `awaiting_continuation`：本段已结束，但会话助手消息数还低于 `session.minAssistantMessages`（默认 15）。**会话没有关闭，仍占用并发槽**。主控验收本段后写下一份任务书，用 `handoffctl continue <id> --prompt-file ./next-task.md --json` 继续同一 thread；
-  - `awaiting_supervisor`：会话已达到最低轮数（或达到最高轮数 / 出错），已释放并发槽，需要主控验收；若 `trigger=max_assistant_messages` / `outcomeStatus=session_limit`，说明达到上限，需要新会话；
+  - `awaiting_continuation`：本段已结束，但会话还不满足合格最低值（助手 completion 默认需 ≥15 轮，且用户轮数需 ≥2 轮）。**会话没有关闭，仍占用并发槽**。主控验收本段后写下一份任务书，用 `handoffctl continue <id> --prompt-file ./next-task.md --json` 继续同一 thread；
+  - `awaiting_supervisor`：会话已满足最低合格值并关闭/释放并发槽（或达到 80 轮 / 95 次调用的轮换上限、出错）。若 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 且 `session.atMaximum=true`，属于正常轮换：**等当前 turn 完整结束后**主控应开新会话在同一 lane 继续，不截断在途回复，之前的合格记录保留；
   - `paused_quota` / `paused_rate_limit`：**不是失败**，已暂停并保留原会话；
   - `failed` / `stopped`：失败或被停止。
 
@@ -154,8 +156,13 @@ handoffctl steer <worker-id> --prompt-file ./next-task.md --json
   "session": {
     "assistantMessages": 7,
     "agentMessages": 3,
+    "userTurns": 1,
+    "calls": 7,
     "minAssistantMessages": 15,
-    "maxAssistantMessages": 100,
+    "maxAssistantMessages": 80,
+    "minUserTurns": 2,
+    "maxAssistantCalls": 95,
+    "qualified": false,
     "belowMinimum": true,
     "atMaximum": false,
     "open": true
@@ -192,23 +199,34 @@ handoffctl config set concurrency.sameWorkspaceParallel false
 
 超限的工人进入 `queued`，有槽位后自动启动。**`running`、`starting`、`handoff_requested` 和 `awaiting_continuation` 都占用并发槽**：会话低于最低助手消息数时即使 turn 已结束，也不会把槽让给其它 worker。单个 lane 的上限优先级：`lanes.<lane>.concurrency` > `concurrency.providers` > `concurrency.models` > `concurrency.default`。`sameWorkspaceParallel=false` 时同一工作目录（跨 lane 也算）同时只允许一个占用槽的会话。
 
-## 会话最低/最高助手消息轮数
+## 会话合格与轮换口径（官网口径）
 
-默认值：
+官网公布的高通过率口径已固化为默认配置：
 
 ```json
-{ "session": { "minAssistantMessages": 15, "maxAssistantMessages": 100 } }
+{
+  "session": {
+    "minAssistantMessages": 15,
+    "maxAssistantMessages": 80,
+    "minUserTurns": 2,
+    "maxAssistantCalls": 95
+  }
+}
 ```
 
+- **合格条件**：同一会话内 `assistantMessages >= 15` **且** `userTurns >= 2`，助手消息 15~80 轮属于合格区间。
 - `metrics.assistantMessages` 按**助手 completion** 累计：每次模型返回一条 assistant 回复 +1，**包括只调用工具、没有可见文本的助手回复**；工具返回（tool result）不算助手消息。实现上与 `thread/tokenUsage/updated` 的次数（`apiCalls`）同步，跨同一 thread 的多个任务段保留。
+- `userTurns` 取 `metrics.turnsStarted`（`turn/start` 次数，包含 `continue` 续派和配额恢复时的用户输入），用于满足“用户 ≥2 轮”。
 - `metrics.agentMessages` 是 `item/completed` 中 `type=agentMessage` 的可见助手文本条数，**不等于**助手消息轮数；一个 turn 中可能有多轮“助手 tool_call + 工具返回”，最后才出现一条可见文本。
 - 一个任务段正常结束（或阈值/软收口结束）后：
-  - `assistantMessages < minAssistantMessages`：状态为 `awaiting_continuation`，**不关闭 app-server、不结束 thread、不释放并发槽**。主控必须用 `handoffctl continue <id> --prompt-file ...` 再派任务激活它；
-  - `minAssistantMessages <= assistantMessages < maxAssistantMessages`：正常关闭会话，状态 `awaiting_supervisor`，释放并发槽；
-  - `assistantMessages >= maxAssistantMessages`：达到上限后中断当前 turn，状态仍是 `awaiting_supervisor`，但 `trigger=max_assistant_messages`、`outcomeStatus=session_limit`、`session.atMaximum=true`，不能再 `continue`，应新建会话。
+  - 不满足合格条件（`assistantMessages < 15` 或 `userTurns < 2`）：状态为 `awaiting_continuation`，**不关闭 app-server、不结束 thread、不释放并发槽**。主控必须用 `handoffctl continue <id> --prompt-file ...` 再派任务激活它；
+  - 已满足合格条件且未到轮换上限：正常关闭会话，状态 `awaiting_supervisor`，释放并发槽；
+  - 达到轮换上限（`assistantMessages >= 80` 或累计 `calls/apiCalls >= 95`）：**不中断在途 turn、不截断回复**；等当前 turn 完整结束后关闭为 `awaiting_supervisor`，`trigger=max_assistant_messages`、`outcomeStatus=session_limit`、`session.atMaximum=true`。若合格条件已满足则 `session.qualified=true`，之前的合格记录保留。主控应在**同一 lane 新开一个会话**继续，不再 `continue` 该会话。
+- 系统指令、有效工具声明、实际工具调用及配对结果由 Codex app-server 会话本身携带，handoffctl 不删除、不改写这些上下文；最终“有效历史”的判定仍以上游为准。任务书、交接单和日志中不得出现真实密钥/凭据。
+- 上游「我的质量」页的撤回由用户控制：handoffctl 不会自动撤回或要求撤回已合格会话。按官网说明，撤回后未交付内容永久删除，不新增未通过记录，但已产生的用量仍计入消耗。
 - 会话因配额暂停时保留原 thread；恢复后仍使用同一会话和同一 lane，助手消息计数继续累计。
 - 守护进程重启时，`awaiting_continuation` 会话仍保留（占用并发槽）；再次 `continue` 会用 `thread/resume` 恢复同一 thread。正在运行的 turn 仍按旧的恢复规则标记，不保证跨重启存活。
-- 正常 `stop` 在助手消息数低于最低值时会被拒绝；只有显式 `handoffctl stop <id> --force`（管理员强制关闭）才允许提前关闭。
+- 正常 `stop` 在会话不满足合格最低值时会被拒绝；只有显式 `handoffctl stop <id> --force`（管理员强制关闭）才允许提前关闭。
 
 > 为什么 `continue` 在空闲会话内部用 `turn/start` 而不是协议里的 `turn/steer`：Codex app-server 的 `turn/steer` 要求 `expectedTurnId` 必须匹配**当前活跃 turn**；`awaiting_continuation` 是一个已完成的 turn，只能用同一 `threadId` 的 `turn/start` 拉起下一段。对主控语义相同：不换 session、不换并发槽，继续给原会话派任务。
 
@@ -298,10 +316,15 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
   "trigger": "item_threshold | token_threshold | hard_interrupt | timeout | turn_completed | max_assistant_messages",
   "outcomeStatus": "completed | handoff_ready | session_limit",
   "session": {
-    "assistantMessages": 15,
+    "assistantMessages": 40,
     "agentMessages": 9,
+    "userTurns": 4,
+    "calls": 40,
     "minAssistantMessages": 15,
-    "maxAssistantMessages": 100,
+    "maxAssistantMessages": 80,
+    "minUserTurns": 2,
+    "maxAssistantCalls": 95,
+    "qualified": true,
     "belowMinimum": false,
     "atMaximum": false,
     "open": false
@@ -336,6 +359,8 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 - `apiCalls`：`thread/tokenUsage/updated` 事件次数（模型请求次数近似值）。
 - `assistantMessages`：助手回复/模型 completion 次数（含只调用工具的助手回复），与 `apiCalls` 同源；用于会话最低/最高轮数闸门。**tool 返回不算助手消息**。
 - `agentMessages`：`item/completed` 中 `agentMessage` 的可见文本条数。仅用于观察“有多少条可见助手文本”，不参与会话轮数闸门。
+- `userTurns`：`turn/start` 次数（含 `continue` 续派与配额恢复输入）；会话合格要求 ≥2。
+- `calls`：与 `apiCalls` 相同，单会话累计调用上限默认 95。
 
 为什么不用 `historyItems` 当助手轮数：一次“助手调用工具 → 工具返回”在上下文里是 **1 条 assistant 消息 + 1 条 tool 消息**（`historyItems` 会把两者及更多内部项都计入），所以 `historyItems` 通常约为助手消息数的 2 倍以上，且用户消息、系统提示、推理/工具项都会影响它。助手限制应按 assistant completion 计，不能按 `historyItems` 或 `agentMessage` 可见文本计。
 
@@ -371,8 +396,10 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `session.minAssistantMessages` | `15` | 会话最低助手消息数；低于该值时不能关闭、继续占用并发 |
-| `session.maxAssistantMessages` | `100` | 会话最高助手消息数；达到后中断并关闭为 `session_limit` |
+| `session.minAssistantMessages` | `15` | 合格所需最低助手 completion 轮数 |
+| `session.maxAssistantMessages` | `80` | 合格区间上限 / 正常轮换点；达到后在当前 turn 结束后关闭为 `session_limit`，不打断在途回复 |
+| `session.minUserTurns` | `2` | 合格所需最低用户轮数；不足时同样不能关闭、继续占用并发 |
+| `session.maxAssistantCalls` | `95` | 单会话累计调用硬上限；达到后在当前 turn 结束后轮换，不丢已合格记录 |
 | `worker.provider` / `worker.model` | `pirten` / `pirten/gpt-6.3-astra` | Codex `thread/start` 的 `modelProvider` 与 `model` |
 | `worker.softItems` / `worker.hardItems` | `82` / `93` | 历史项软/硬阈值 |
 | `worker.softInputTokens` / `worker.hardInputTokens` | `200000` / `232000` | 输入上下文软/硬阈值 |
@@ -385,7 +412,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 | `concurrency.*` | 见上 | 并发上限与同目录限制 |
 | `lanes` | `{}` | 按 key/provider 隔离的通道：`{ "<lane>": { "provider": "<Codex model_provider>", "model": "<model id>", "concurrency": 1 } }`；启动时用 `start --lane <lane>` |
 
-配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`start` 时可用 `--min-assistant-messages N` / `--max-assistant-messages N` 为单个会话覆盖默认值（仍会校验 `max >= min`）。`config set` 的值按 JSON 解析，不能解析则当字符串。
+配置修改立即对**之后启动**的 worker 生效；已启动 worker 使用创建时的配置快照。`start` 时可用 `--min-assistant-messages N` / `--max-assistant-messages N` / `--min-user-turns N` / `--max-assistant-calls N` 为单个会话覆盖默认值（仍会校验 `max >= min` 且 `maxAssistantCalls >= maxAssistantMessages`）。`config set` 的值按 JSON 解析，不能解析则当字符串。
 
 ## 守护进程与状态
 
@@ -417,7 +444,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 
 - 仅通过 Codex `app-server` 的 stdio JSON-RPC 驱动一个 turn 型工人会话；不自动写下一段任务（由主控通过 CLI 决定）。
 - 工人不会自动派生子代理；`historyItems` 口径为本地保守估计（见上）。
-- 截止 v0.6.1，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
+- 截止 v0.7.0，本仓库的自动化测试全部使用离线 mock app-server（包括模拟 `/v1/models` 返回）；没有在仓库内附带真实网关集成测试或“智商检测”。
 - `setup` 可代为创建并写入 Codex provider；除此之外工作目录/模型/provider 仍需要 Codex CLI 与 `~/.codex/config.toml`（或运行环境）合法可用；如果 `codex app-server` 版本协议变动，需要同步更新 `src/worker-runner.mjs`。
 - 本项目是独立本地工具，与 OpenAI / Codex / 任何网关厂商无隶属关系。
 
@@ -427,7 +454,7 @@ handoffctl start --lane B --prompt-file ./task-b.md --cwd "D:/work/b" --json
 npm test
 ```
 
-测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、**助手消息低于最低值时保持同一 thread/进程并占用并发槽、`continue` 续派、仅 tool-call 的助手 completion 也计入轮数、达到最高值 `session_limit`、守护进程重启后同一 thread 恢复、低于最低值时拒绝普通 stop**、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
+测试覆盖：配置校验与脱敏、配额/限流分类与复位时间计算、正常完成、软历史项阈值收口写交接单、软 token 阈值、硬阈值中断 + 兜底交接单、配额暂停后同一 `threadId` 自动恢复、并发排队、多 lane 独立并发、A lane 配额阻塞时新 A 排队 / B 独立执行 / A 恢复同一 thread、**助手消息低于最低值时保持同一 thread/进程并占用并发槽、`continue` 续派、仅 tool-call 的助手 completion 也计入轮数、用户轮数不足 2 时仍保持会话、达到轮换上限 `session_limit` 且不中断在途 turn、守护进程重启后同一 thread 恢复、最低合格值以下拒绝普通 stop**、`setup` 交互向导（单通道 / 双通道 / 无 provider 新用户流程：API Key 不回显、`GET /v1/models` 选模型、追加 Codex provider 与备份、保存本机 secrets、不泄漏密钥字段），以及 Agent 使用的 `setup --non-interactive` 单通道 / 多 lane 配置与参数解析回归。
 
 给主控模型使用的操作规范见 [`SKILL.md`](./SKILL.md)。
 

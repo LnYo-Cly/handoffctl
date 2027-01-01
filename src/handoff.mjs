@@ -149,6 +149,11 @@ export function collectArtifacts({ worker, cfg, store, trigger, outcomeStatus, e
     try { handoffExcerpt = excerpt(redactSecrets(fs.readFileSync(handoffPath, 'utf8')), 1200) } catch {}
   }
 
+  const assistantMessages = Number(worker.metrics?.assistantMessages || 0)
+  const userTurns = Number(worker.metrics?.turnsStarted || 0)
+  const calls = Number(worker.metrics?.apiCalls || 0)
+  const qualified = assistantMessages >= cfg.session.minAssistantMessages && userTurns >= cfg.session.minUserTurns
+  const atMaximum = assistantMessages >= cfg.session.maxAssistantMessages || calls >= cfg.session.maxAssistantCalls
   const result = {
     status: outcomeStatus,
     trigger: trigger || null,
@@ -172,12 +177,17 @@ export function collectArtifacts({ worker, cfg, store, trigger, outcomeStatus, e
       workerLog: path.join(dir, 'worker.log'),
     },
     session: {
-      assistantMessages: Number(worker.metrics?.assistantMessages || 0),
+      assistantMessages,
       agentMessages: Number(worker.metrics?.agentMessages || 0),
+      userTurns,
+      calls,
       minAssistantMessages: cfg.session.minAssistantMessages,
       maxAssistantMessages: cfg.session.maxAssistantMessages,
-      belowMinimum: Number(worker.metrics?.assistantMessages || 0) < cfg.session.minAssistantMessages,
-      atMaximum: Number(worker.metrics?.assistantMessages || 0) >= cfg.session.maxAssistantMessages,
+      minUserTurns: cfg.session.minUserTurns,
+      maxAssistantCalls: cfg.session.maxAssistantCalls,
+      qualified,
+      belowMinimum: !qualified,
+      atMaximum,
     },
     finishedAt: new Date().toISOString(),
   }

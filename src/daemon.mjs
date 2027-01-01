@@ -229,15 +229,26 @@ export class Daemon {
     const out = publicWorker(worker)
     const sessionCfg = worker.settings?.session || DEFAULT_CONFIG.session
     const assistantMessages = Number(worker.metrics?.assistantMessages || 0)
+    const userTurns = Number(worker.metrics?.turnsStarted || 0)
+    const calls = Number(worker.metrics?.apiCalls || 0)
     const minAssistantMessages = Number(sessionCfg.minAssistantMessages ?? 15)
-    const maxAssistantMessages = Number(sessionCfg.maxAssistantMessages ?? 100)
+    const maxAssistantMessages = Number(sessionCfg.maxAssistantMessages ?? 80)
+    const minUserTurns = Number(sessionCfg.minUserTurns ?? 2)
+    const maxAssistantCalls = Number(sessionCfg.maxAssistantCalls ?? 95)
+    const qualified = assistantMessages >= minAssistantMessages && userTurns >= minUserTurns
+    const atMaximum = assistantMessages >= maxAssistantMessages || calls >= maxAssistantCalls
     out.session = {
       assistantMessages,
       agentMessages: Number(worker.metrics?.agentMessages || 0),
+      userTurns,
+      calls,
       minAssistantMessages,
       maxAssistantMessages,
-      belowMinimum: assistantMessages < minAssistantMessages,
-      atMaximum: assistantMessages >= maxAssistantMessages,
+      minUserTurns,
+      maxAssistantCalls,
+      qualified,
+      belowMinimum: !qualified,
+      atMaximum,
       open: SESSION_OPEN_STATES.has(worker.state),
     }
     return out
@@ -268,7 +279,7 @@ export class Daemon {
     }
     const allowed = ['provider', 'model', 'softItems', 'hardItems', 'softInputTokens', 'hardInputTokens', 'maxTurnMinutes', 'sandbox', 'fallbackHandoff']
     for (const k of allowed) if (overrides[k] !== undefined) cfgObj.worker[k] = overrides[k]
-    for (const k of ['minAssistantMessages', 'maxAssistantMessages']) if (overrides[k] !== undefined) cfgObj.session[k] = overrides[k]
+    for (const k of ['minAssistantMessages', 'maxAssistantMessages', 'minUserTurns', 'maxAssistantCalls']) if (overrides[k] !== undefined) cfgObj.session[k] = overrides[k]
     if (laneDef) {
       cfgObj.worker.provider = laneDef.provider
       cfgObj.worker.model = laneDef.model
@@ -323,10 +334,12 @@ export class Daemon {
     const worker = this.getWorker(id)
     const cfg = normalizeConfig(worker.settings || this.reloadConfig())
     const count = Number(worker.metrics?.assistantMessages || 0)
+    const userTurns = Number(worker.metrics?.turnsStarted || 0)
     const min = cfg.session.minAssistantMessages
+    const minUserTurns = cfg.session.minUserTurns
     const protectedStates = new Set([...OCCUPYING_STATES, ...PAUSED_STATES])
-    if (!params.force && protectedStates.has(worker.state) && count < min) {
-      const err = new Error(`session ${id} has only ${count}/${min} assistant messages; below minimum and cannot be closed. Send the next task with: handoffctl continue ${id} --prompt-file <file>`)
+    if (!params.force && protectedStates.has(worker.state) && (count < min || userTurns < minUserTurns)) {
+      const err = new Error(`session ${id} is below qualification minimum (assistantMessages=${count}/${min}, userTurns=${userTurns}/${minUserTurns}); cannot be closed. Send the next task with: handoffctl continue ${id} --prompt-file <file>`)
       err.code = 'session_minimum_not_met'
       throw err
     }
@@ -358,8 +371,9 @@ export class Daemon {
     }
     const cfg = normalizeConfig(worker.settings || this.reloadConfig())
     const count = Number(worker.metrics.assistantMessages || 0)
-    if (count >= cfg.session.maxAssistantMessages) {
-      throw new Error(`session ${id} reached max assistant messages (${count}/${cfg.session.maxAssistantMessages}); start a new session instead`)
+    const calls = Number(worker.metrics.apiCalls || 0)
+    if (count >= cfg.session.maxAssistantMessages || calls >= cfg.session.maxAssistantCalls) {
+      throw new Error(`session ${id} reached its rotation limit (assistantMessages=${count}/${cfg.session.maxAssistantMessages}, calls=${calls}/${cfg.session.maxAssistantCalls}); start a new session instead`)
     }
     const nextSegment = Number(worker.segmentCount || 1) + 1
     worker.segmentCount = nextSegment

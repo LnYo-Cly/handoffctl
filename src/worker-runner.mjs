@@ -60,7 +60,6 @@ export class WorkerRunner {
     this.startedAtMs = 0
     this.softNotified = false
     this.hardInterrupted = false
-    this.maxReached = false
     this.stopRequested = false
     this.timedOut = false
     this.turnFinished = false
@@ -122,7 +121,8 @@ export class WorkerRunner {
       let outcome = await this.finishTurnOutcome(turn)
       while (outcome.state === 'awaiting_continuation') {
         const min = this.cfg.session.minAssistantMessages
-        this.log(`session is below minimum assistant messages (${this.worker.metrics.assistantMessages || 0}/${min}); holding concurrency slot and waiting for the next task`)
+        const minUser = this.cfg.session.minUserTurns
+        this.log(`session is below qualification minimum (assistantMessages=${this.worker.metrics.assistantMessages || 0}/${min}, userTurns=${this.worker.metrics.turnsStarted || 0}/${minUser}); holding concurrency slot and waiting for the next task`)
         this.progressPatch({ state: 'awaiting_continuation', pendingResume: false, pausedUntil: null, pauseInfo: null })
         const next = await this.waitForContinuation()
         if (this.stopRequested) return { state: 'stopped' }
@@ -211,7 +211,7 @@ export class WorkerRunner {
     })
     this.appendLog(`app-server spawned pid=${child.pid}`)
     await this.client.request('initialize', {
-      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.6.1' },
+      clientInfo: { name: 'handoffctl', title: 'handoffctl worker', version: '0.7.0' },
       capabilities: { experimentalApi: true },
     }, 30000)
     this.client.notify('initialized')
@@ -307,7 +307,6 @@ export class WorkerRunner {
     this.lastAgentMessage = ''
     this.softNotified = false
     this.hardInterrupted = false
-    this.maxReached = false
     this.timedOut = false
     this.softTrigger = null
     this.progressPatch({ state: 'running', lastError: null })
@@ -380,16 +379,6 @@ export class WorkerRunner {
   async maybeThreshold() {
     if (!this.client || !this.threadId || this.turnFinished || this.turnResolve === null || this.stopRequested) return
     const r = this.metricsReached()
-    const assistantMessages = Number(this.worker.metrics.assistantMessages || 0)
-    const maxMessages = this.cfg.session.maxAssistantMessages
-    if (assistantMessages >= maxMessages) {
-      if (!this.maxReached) {
-        this.maxReached = true
-        this.log(`session max assistant messages reached (${assistantMessages}/${maxMessages}); interrupting turn`)
-        try { await this.client.request('turn/interrupt', { threadId: this.threadId, turnId: this.activeTurnId }, 10000) } catch (err) { this.log(`max-turn interrupt failed: ${err.message}`) }
-      }
-      return
-    }
     if (r.hard) {
       if (!this.hardInterrupted) {
         this.hardInterrupted = true
@@ -454,9 +443,7 @@ export class WorkerRunner {
 
   async finishTurnOutcome(turn) {
     if (this.stopRequested) return { state: 'stopped' }
-    const rawStatus = turn?.status || 'failed'
-    // A max-message interrupt can surface as failed on some app-server versions; it is still a closed session, not a work failure.
-    const status = this.maxReached && rawStatus === 'failed' ? 'interrupted' : rawStatus
+    const status = turn?.status || 'failed'
     if (status === 'failed') {
       const cls = classifyFailure(turn, { quotaPause: this.cfg.quotaPause }, Date.now())
       this.worker.lastError = cls.message
@@ -484,12 +471,17 @@ export class WorkerRunner {
     }
 
     const assistantMessages = Number(this.worker.metrics.assistantMessages || 0)
+    const userTurns = Number(this.worker.metrics.turnsStarted || 0)
+    const calls = Number(this.worker.metrics.apiCalls || 0)
     const minAssistantMessages = this.cfg.session.minAssistantMessages
     const maxAssistantMessages = this.cfg.session.maxAssistantMessages
+    const minUserTurns = this.cfg.session.minUserTurns
+    const maxAssistantCalls = this.cfg.session.maxAssistantCalls
+    const atMaximum = assistantMessages >= maxAssistantMessages || calls >= maxAssistantCalls
     const r = this.metricsReached()
     let trigger
     let outcomeStatus
-    if (this.maxReached || assistantMessages >= maxAssistantMessages) { trigger = 'max_assistant_messages'; outcomeStatus = 'session_limit' }
+    if (atMaximum) { trigger = 'max_assistant_messages'; outcomeStatus = 'session_limit' }
     else if (this.timedOut) { trigger = 'timeout'; outcomeStatus = 'handoff_ready' }
     else if (this.hardInterrupted) { trigger = 'hard_interrupt'; outcomeStatus = 'handoff_ready' }
     else if (this.softNotified || r.soft) {
@@ -508,8 +500,13 @@ export class WorkerRunner {
     this.worker.result = result
     this.worker.trigger = trigger
     this.worker.outcomeStatus = outcomeStatus
-    if (assistantMessages < minAssistantMessages) {
-      return { state: 'awaiting_continuation', trigger, outcomeStatus, assistantMessages, minAssistantMessages, maxAssistantMessages }
+    const qualified = assistantMessages >= minAssistantMessages && userTurns >= minUserTurns
+    if (atMaximum) {
+      this.log(`session rotation limit reached (assistantMessages=${assistantMessages}/${maxAssistantMessages}, calls=${calls}/${maxAssistantCalls}, qualified=${qualified}); in-flight turn completed, close and start a new session to continue`)
+      return { state: 'awaiting_supervisor', trigger, outcomeStatus }
+    }
+    if (!qualified) {
+      return { state: 'awaiting_continuation', trigger, outcomeStatus, assistantMessages, userTurns, minAssistantMessages, minUserTurns, maxAssistantMessages, maxAssistantCalls }
     }
     return { state: 'awaiting_supervisor', trigger, outcomeStatus }
   }

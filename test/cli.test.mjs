@@ -44,7 +44,7 @@ test('non-interactive setup parses boolean flag, saves single mode and multi lan
     assert.equal(single.worker.model, 'pirten/gpt-6.3-astra')
     assert.deepEqual(single.lanes, {})
     assert.deepEqual(single.warnings, [])
-    assert.deepEqual(single.session, { minAssistantMessages: 12, maxAssistantMessages: 80 })
+    assert.deepEqual(single.session, { minAssistantMessages: 12, maxAssistantMessages: 80, minUserTurns: 2, maxAssistantCalls: 95 })
 
     const lanes = {
       A: { provider: 'pirten', model: 'pirten/gpt-6.3-astra', concurrency: 1 },

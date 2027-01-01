@@ -36,14 +36,14 @@ description: >-
    - 单通道还是多通道？
    - 单通道：选哪个 provider / 模型？多通道：每条 lane 的名称、provider、模型、并发；
    - 阈值用默认（82/93、200000/232000）还是自定义？
-   - 会话助手消息范围用默认（最少 15 / 最多 100）还是自定义？
+   - 会话合格与轮换范围用默认（助手 15~80、用户≥2、累计调用上限 95）还是自定义？
    然后用非交互方式落盘，**不要让用户打开终端**：
    ```sh
    handoffctl setup --non-interactive --mode single --provider pirten --model pirten/gpt-6.3-astra --json
    # 或多通道：
    handoffctl setup --non-interactive --lanes '{"A":{"provider":"pirten_a","model":"pirten_a/gpt-6.3-astra","concurrency":1},"B":{"provider":"pirten_b","model":"pirten_b/gpt-6.3-astra","concurrency":1}}' --json
    ```
-   若用户要改会话助手消息范围，可在 `setup --non-interactive` 后加 `--min-assistant-messages N --max-assistant-messages N`，或事后 `handoffctl config set session.minAssistantMessages N` / `session.maxAssistantMessages N`。保存后用 `handoffctl config show --json` 复核，并检查 `warnings`（未知 provider）。
+   若用户要改会话口径，可在 `setup --non-interactive` 后加 `--min-assistant-messages N --max-assistant-messages N --min-user-turns N --max-assistant-calls N`，或事后 `handoffctl config set session.minAssistantMessages N` / `session.maxAssistantMessages N` / `session.minUserTurns N` / `session.maxAssistantCalls N`。保存后用 `handoffctl config show --json` 复核，并检查 `warnings`（未知 provider）。
 3. **完全没有 provider 的新用户**：不要让对方复制粘贴一串 CLI。你在对话里问清：单通道还是多通道、provider id、base_url、模型、并发；API Key **不要在聊天里让用户发送明文**。让用户通过 Codex/Magpie 自己的登录界面/环境变量提供，或在用户方便时运行一次交互式 `handoffctl setup`（本机私密输入，不回显，可保存到 `~/.handoffctl/secrets.json`）；之后你再用 `--non-interactive` 或 `config set` 完成配置。
 4. **不要向用户索要或记录 API Key 明文**；Key 只应存在于用户自己的环境变量 / `~/.handoffctl/secrets.json` / Magpie 配置中，绝不写进任务书、仓库或 `config.json`。
 5. 全部配置完成后，再进入下面的派发流程；正常使用过程中用户只需用自然语言和你沟通任务，不需要调用任何 CLI。
@@ -102,8 +102,8 @@ handoffctl wait <id> --timeout 30 --json
 | 情况 | 你要做什么 |
 |---|---|
 | `waitTimedOut: true`，`state=queued/running/handoff_requested/starting` | 可以继续等待（再调一次 `wait`），或处理别的任务后再查 `status <id>` |
-| `state=awaiting_continuation` | 本段已结束，但 `session.assistantMessages < session.minAssistantMessages`。**会话未关闭、仍占用并发槽**。进入第 4 步验收本段，然后写下一份任务书，用 `handoffctl continue <id> --prompt-file ... --json` 继续同一会话；其他新 worker 此时排队是正常的，不要强停它来腾槽 |
-| `state=awaiting_supervisor` | 会话已达到最低轮数并关闭/释放槽（或达到最高轮数/失败），进入第 4 步验收；若 `trigger=max_assistant_messages` 或 `outcomeStatus=session_limit`，不能再续，应开新会话 |
+| `state=awaiting_continuation` | 本段已结束，但还未满足合格条件：`session.assistantMessages < 15` 或 `session.userTurns < 2`（默认值）。**会话未关闭、仍占用并发槽**。进入第 4 步验收本段，然后写下一份任务书，用 `handoffctl continue <id> --prompt-file ... --json` 继续同一会话；其他新 worker 此时排队是正常的，不要强停它来腾槽 |
+| `state=awaiting_supervisor` | 会话满足合格条件后关闭/释放槽，或达到 80 轮 / 95 次调用的轮换上限，进入第 4 步验收；若 `session.atMaximum=true` / `trigger=max_assistant_messages` / `outcomeStatus=session_limit`，这是正常轮换，不能再续，应在同一 lane 开新会话继续 |
 | `state=paused_quota` 或 `paused_rate_limit` | **不是失败**。工人保留了原会话，到 `pausedUntil` 后会自动恢复（同一 thread）。你可以先做别的非受限任务；稍后 `status <id>` 或 `wait <id>` 再看。不要为了“补上”而另派一个 Pirten 工人 |
 | `state=failed` | 看 `lastError` 与 `result.error`，决定修复环境/换任务/告知用户 |
 | `state=stopped` | 已停止（你或用户要求） |
@@ -126,10 +126,10 @@ handoffctl show <id> last-message
 - 如 `result.handoff.exists == false` 或 `diff` 不完整，按失败/返工处理；
 - 不要只相信 `HANDOFF.md` 或工人自述。
 
-先看 `worker.session`：`assistantMessages`、`belowMinimum`、`atMaximum`、`open`。然后由你决定：
+先看 `worker.session`：`assistantMessages`、`userTurns`、`calls`、`qualified`、`belowMinimum`、`atMaximum`、`open`。然后由你决定：
 
-- **续派同一会话**：若 `state=awaiting_continuation`（`session.belowMinimum=true`），写下一段任务书后 `handoffctl continue <id> --prompt-file ... --json`；不要新建 worker；
-- **新会话**：只有当本会话已 `awaiting_supervisor`（已达到最低轮数并关闭）且需要新的独立工作时，才 `handoffctl start ... --json`；
+- **续派同一会话**：若 `state=awaiting_continuation`（`session.belowMinimum=true`，助手未到 15 或用户轮数未到 2），写下一段任务书后 `handoffctl continue <id> --prompt-file ... --json`；不要新建 worker；
+- **新会话**：只有当本会话已 `awaiting_supervisor` 且已满足最低合格值（`session.qualified=true`）时，才在同一 lane `handoffctl start ... --json`；若 `session.atMaximum=true`，这是达到 80 轮或 95 次调用的正常轮换，同样开新会话，不视为失败，也不撤回/丢弃上一会话已合格记录；
 - **返工**：在任务书里写明缺陷、期望行为、复现命令；
 - **结束**：向用户汇报实际结果、未解决问题与证据。
 
@@ -139,7 +139,13 @@ handoffctl show <id> last-message
 - `historyItems` 计 `userMessage`、`agentMessage`、各类工具/结果项（不含 `reasoning`），是本地保守估计；`inputTokens` 来自 Codex 的 `thread/tokenUsage/updated` 最近输入值。
 - 配额耗尽时**不要**把 `paused_*` 当作失败或重新派发替换工人；等它自动恢复原会话。若配置关闭了自动恢复，用 `handoffctl resume <id> --json`。
 - 多 key 隔离：每条 lane 有自己的队列与并发；A lane 有暂停时，新的 A 任务会保持 `queued`，只等待 A 恢复，不会被调度到 B lane。`wait` 返回的 worker 里可核对 `lane/provider/model/threadId`。
-- **会话最低/最高助手消息数**：默认 `session.minAssistantMessages=15`、`session.maxAssistantMessages=100`。助手消息按**助手 completion**（`thread/tokenUsage/updated` / `assistantMessages`，包含只调用工具的助手回复）计数并跨任务段累计；**工具返回不算助手消息**，`agentMessages` 只是可见文本条数，不能拿来当轮数。低于最低值时会话状态变为 `awaiting_continuation`，**保持原 app-server 进程、原 thread，并继续占用并发槽**；必须用 `continue` 给同一会话追加任务，直到达到最低值才允许关闭。达到最高值时以 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 关闭，不能再续。不要为了绕过未达标的会话而改用另一条 lane 或新 key，除非用户明确要求新建另一个独立任务。
+- **官网合格/轮换口径**：默认 `session.minAssistantMessages=15`、`session.maxAssistantMessages=80`、`session.minUserTurns=2`、`session.maxAssistantCalls=95`。
+  - 合格必须同时满足：助手 completion 15~80 轮、用户轮数 ≥2；助手消息按 `thread/tokenUsage/updated` / `assistantMessages` 计数（含只调用工具的助手回复），**tool 返回不算助手消息**；`agentMessages` 只是可见文本条数，`userTurns` 是 `turn/start` 次数。
+  - 未达到 15 助手轮或用户不足 2 轮时，状态变为 `awaiting_continuation`，**保持原 app-server 进程、原 thread，并继续占用并发槽**；必须用 `continue` 给同一会话追加任务。其他新 worker 排队时不要强停它腾槽。
+  - 达到 80 轮或累计调用 95 次时，**等当前在途 turn 完整结束后**再以 `trigger=max_assistant_messages` / `outcomeStatus=session_limit` 关闭，**不中断在途回复**；若满足合格条件则 `session.qualified=true`，前面已合格记录保留。主控随后在同一 lane 新开会话继续。
+  - 系统指令、有效工具声明、实际调用及配对结果由 Codex app-server 原样携带；最终“有效历史”由上游判定。不要把真实密钥/凭据写进任务书或交接单。
+  - 上游「我的质量」页的撤回由用户控制：不要自动建议撤回已合格会话；按官网说明，撤回后未交付内容永久删除，不新增未通过记录，但已产生的用量仍计入消耗。
+- 不要为了绕过未达标的会话而改用另一条 lane 或新 key，除非用户明确要求新建另一个独立任务。
 - `awaiting_continuation` 不是失败，也不是“已完成可归档”；它只是等待你派下一段任务。
 - 并发控制：
   ```sh
@@ -154,4 +160,4 @@ handoffctl show <id> last-message
 - 绝不把真实 API Key、Token、密码、私钥、Cookie、认证头写进任务书、示例或提交的代码。
 - 不要让工人读取/打印 `.env`、`auth.json`、私钥等敏感文件；如必须处理配置示例，用明显占位符。
 - 恢复或续段时不要更换受限网关的 key/账号（可能触发引用无效）。
-- 不要在会话低于最低助手消息数时停止它：普通 `handoffctl stop <id>` 会被拒绝。只有用户明确要求紧急关闭时才用 `handoffctl stop <id> --force --json`；正常情况请用 `continue` 续派直到会话可以关闭。
+- 不要在会话未满足最低合格条件（助手未到 15 或用户未到 2 轮）时停止它：普通 `handoffctl stop <id>` 会被拒绝。只有用户明确要求紧急关闭时才用 `handoffctl stop <id> --force --json`；正常情况请用 `continue` 续派直到会话可以关闭。

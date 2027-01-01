@@ -25,6 +25,7 @@ async function withDaemon(t, mutateConfig = () => {}, fn) {
   cfg.worker.maxTurnMinutes = 2
   // Legacy tests assert one-turn session closure; the shipped default is 15 assistant messages.
   cfg.session.minAssistantMessages = 1
+  cfg.session.minUserTurns = 1
   cfg.quotaPause.graceSeconds = 0
   mutateConfig(cfg)
   saveConfig(cfg, home)
@@ -307,6 +308,29 @@ test('assistant message gate counts tool-call assistant completions, not tool ou
   })
 })
 
+test('session also requires at least two user turns before it may close', async (t) => {
+  await withDaemon(t, () => {}, async ({ home, work }) => {
+    const a = await requestDaemon(home, 'start', {
+      prompt: '[MOCK:MULTI] one user turn with two assistant completions', cwd: work,
+      overrides: { minAssistantMessages: 2, minUserTurns: 2 },
+    })
+    const first = await waitState(home, a.id, ['awaiting_continuation', 'awaiting_supervisor', 'failed'], 8000)
+    assert.equal(first.state, 'awaiting_continuation', '15+ assistant completions alone are not enough without 2 user turns')
+    assert.equal(first.session.assistantMessages, 2)
+    assert.equal(first.session.userTurns, 1)
+    assert.equal(first.session.minUserTurns, 2)
+    assert.equal(first.session.qualified, false)
+    assert.equal(first.session.belowMinimum, true)
+    await requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:MULTI] second user turn with two assistant completions' })
+    const done = await waitState(home, a.id, ['awaiting_supervisor', 'awaiting_continuation', 'failed'], 8000)
+    assert.equal(done.state, 'awaiting_supervisor')
+    assert.equal(done.session.assistantMessages, 4)
+    assert.equal(done.session.userTurns, 2)
+    assert.equal(done.session.qualified, true)
+    assert.equal(done.session.belowMinimum, false)
+  })
+})
+
 test('session at max assistant messages closes as session_limit and refuses another continuation', async (t) => {
   await withDaemon(t, () => {}, async ({ home, work }) => {
     const a = await requestDaemon(home, 'start', {
@@ -322,6 +346,9 @@ test('session at max assistant messages closes as session_limit and refuses anot
     assert.equal(done.outcomeStatus, 'session_limit')
     assert.equal(done.session.assistantMessages, 2)
     assert.equal(done.session.atMaximum, true)
+    assert.equal(done.session.qualified, true)
+    const calls = fs.readFileSync(path.join(work, '.mock-calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(calls.filter((c) => c.method === 'turn/interrupt').length, 0, 'rotation limit must not truncate an in-flight turn')
     await assert.rejects(
       () => requestDaemon(home, 'continue', { id: a.id, prompt: '[MOCK:NORMAL] third segment' }),
       /not waiting for a continuation/,
@@ -378,7 +405,7 @@ test('below-minimum session refuses stop without force, then stops with explicit
     assert.equal(first.state, 'awaiting_continuation')
     await assert.rejects(
       () => requestDaemon(home, 'stop', { id: a.id }),
-      /below minimum and cannot be closed/,
+      /below qualification minimum.*cannot be closed/,
     )
     assert.equal((await getWorker(home, a.id)).state, 'awaiting_continuation')
     const stopped = await requestDaemon(home, 'stop', { id: a.id, force: true }, 10000)
